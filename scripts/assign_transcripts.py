@@ -1,13 +1,15 @@
 import argparse
+import io
 import logging
 import re
-import subprocess
+import shutil
 import tempfile
-from contextlib import contextmanager
+from pathlib import Path
 
 import bioframe as bf
 import numpy as np
 import pandas as pd
+import pysam
 
 if __name__ in ("__main__", "__mp_main__") and not __package__:
     import flora_io
@@ -57,18 +59,66 @@ def init_logger(args):
     logging.root.setLevel(args.verbosity * 10)
 
 
-@contextmanager
-def bam_to_split_bed(bam_path):
-    bam = flora_io.input_path(bam_path)
-    bedtools = flora_io.tool_path("bedtools")
-    if bedtools is None:
-        raise FileNotFoundError("bedtools not found on an absolute, trusted PATH")
-    with tempfile.NamedTemporaryFile(suffix=".split.bed") as bed:
-        subprocess.run(
-            [bedtools, "bamtobed", "-split", "-i", str(bam)],
-            stdout=bed, check=True, shell=False,
-        )
-        yield bed.name
+def split_bed_lines(bam):
+    """Reproduce bedtools bamtobed -split in alignment order, including zero-length blocks."""
+    for read in bam:
+        if read.is_unmapped:
+            continue
+        chrom = read.reference_name
+        if chrom is None:
+            raise ValueError("Mapped BAM record has no reference")
+        name = read.query_name or "*"
+        if read.is_read1:
+            name += "/1"
+        if read.is_read2:
+            name += "/2"
+        strand = "-" if read.is_reverse else "+"
+        tail = f"\t{name}\t{read.mapping_quality}\t{strand}\n"
+        start = end = read.reference_start
+        for op, length in read.cigartuples or ():
+            # Only N starts a new block. Keep deletions inside the block and
+            # ignore insertions/clips/padding, unlike AlignedSegment.get_blocks().
+            if op in (0, 2, 7, 8):  # M, D, =, X
+                end += length
+            elif op == pysam.CREF_SKIP:
+                yield f"{chrom}\t{start}\t{end}{tail}".encode()
+                end += length
+                start = end
+            elif op not in (1, 4, 5, 6):  # I, S, H, P
+                raise ValueError(f"Unsupported BAM CIGAR operation: {op}")
+        yield f"{chrom}\t{start}\t{end}{tail}".encode()
+
+
+class _BedStream(io.RawIOBase):
+    """Feed the existing pandas parser without materializing a full BED file."""
+
+    def __init__(self, bam):
+        self.lines = split_bed_lines(bam)
+        self.pending = bytearray()
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        data = self.pending
+        if len(data) < len(buffer):
+            for line in self.lines:
+                data.extend(line)
+                if len(data) >= len(buffer):
+                    break
+        count = min(len(buffer), len(data))
+        buffer[:count] = memoryview(data)[:count]
+        self.pending = data[count:]
+        return count
+
+
+def _raw_chunks(bam_path, cols, chunk_size):
+    # Keep the original BED6 column inference (notably numeric identifiers).
+    with flora_io.open_input(bam_path) as source, pysam.AlignmentFile(source, "rb", check_sq=False) as bam:
+        with io.BufferedReader(_BedStream(bam)) as bed, pd.read_csv(
+            bed, sep="\t", header=None, names=cols, chunksize=chunk_size
+        ) as reader:
+            yield from reader
 
 
 def extract_attr(attr, key):
@@ -135,20 +185,13 @@ def normalize_bed_chunk(df, block_offset=0):
     return df
 
 
-def iter_bed_chunks(bed_path, chunk_size):
+def iter_bed_chunks(bam_path, chunk_size):
     cols = ["chrom", "start", "end", "name", "score", "strand"]
     chunk_size = max(1, int(chunk_size))
     carry = pd.DataFrame(columns=cols)
     block_offset = 0
 
-    reader = flora_io.iter_csv(
-        bed_path,
-        sep="\t",
-        header=None,
-        names=cols,
-        chunksize=chunk_size,
-    )
-    for raw_chunk in reader:
+    for raw_chunk in _raw_chunks(bam_path, cols, chunk_size):
         if len(carry) > 0:
             raw_chunk = pd.concat([carry, raw_chunk], ignore_index=True)
             carry = carry.iloc[0:0].copy()
@@ -156,7 +199,7 @@ def iter_bed_chunks(bed_path, chunk_size):
         if raw_chunk.empty:
             continue
 
-        # bedtools emits split blocks from one alignment consecutively. Keep the
+        # Split blocks from one alignment arrive consecutively. Keep the
         # final read_id for the next chunk so a multi-exon read is never assigned
         # using only a subset of its blocks.
         last_read = str(raw_chunk.iloc[-1]["name"])
@@ -306,13 +349,23 @@ def main(args):
     init_logger(args)
 
     exons = load_gtf(args.gtf)
+    bam = flora_io.input_path(args.bam)
     output = flora_io.output_path(args.output)
     n_chunks = 0
     n_rows = 0
 
-    with bam_to_split_bed(args.bam) as bed_path, flora_io.open_chunk_output(output) as stream:
-        if exons.shape[0] > 0:
-            for n_chunks, bed_chunk in enumerate(iter_bed_chunks(bed_path, args.chunk_size), 1):
+    if output.exists() and (output.samefile(bam) or output.samefile(args.gtf)):
+        raise ValueError("Transcript output must differ from input files")
+
+    # Defer opening the destination until the entire BAM has decoded. Keep
+    # the output name to preserve compression and archive member naming.
+    with tempfile.TemporaryDirectory(prefix="flora-transcripts-") as directory:
+        staged = Path(directory) / output.name
+        with flora_io.open_chunk_output(staged) as stream:
+            for bed_chunk in iter_bed_chunks(bam, args.chunk_size):
+                if exons.empty:
+                    continue
+                n_chunks += 1
                 out = assign_transcripts_for_reads(bed_chunk, exons, args.mapq)
                 n_rows += len(out)
                 flora_io.write_csv_chunk(out, stream, sep="\t", index=False, header=False, mode="a")
@@ -322,7 +375,9 @@ def main(args):
                     len(bed_chunk),
                     len(out),
                 )
-        logger.info("Finished transcript assignment: chunks=%s reads=%s", n_chunks, n_rows)
+        with flora_io.open_input(staged) as source, flora_io.open_output(output, "wb") as target:
+            shutil.copyfileobj(source, target)
+    logger.info("Finished transcript assignment: chunks=%s reads=%s", n_chunks, n_rows)
 
 
 if __name__ == "__main__":

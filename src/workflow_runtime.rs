@@ -127,6 +127,7 @@ pub fn setup_tools(mut args: Vec<OsString>) -> Result<()> {
     let installer = root.join("packaging/setup_tools.pyc");
     fs::create_dir_all(&builder)?;
     write_asset(&installer, pyc!("setup_tools.pyc"))?;
+    write_asset(&root.join("packaging/toolchain.pyc"), pyc!("toolchain.pyc"))?;
     write_asset(&builder.join("build.pyc"), pyc!("build.pyc"))?;
     write_asset(
         &builder.join("same_start_index.h"),
@@ -138,6 +139,7 @@ pub fn setup_tools(mut args: Vec<OsString>) -> Result<()> {
     )?;
 
     let status = Command::new(&python)
+        .arg("-I")
         .arg(installer)
         .args(args)
         .status()

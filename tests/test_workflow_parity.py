@@ -416,42 +416,71 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
             with self.assertRaisesRegex(self.comparator.ComparisonError, "extra"):
                 self.comparator.compare_tree(expected, actual, manifest)
 
-    def test_missing_pinned_samtools_falls_back_to_active_environment(self):
-        configured = {"samtools": ".conda-env/bin/samtools"}
-        previous = os.environ.get("FLORA_SAMTOOLS")
-        os.environ["FLORA_SAMTOOLS"] = "/active/conda/bin/samtools"
-        try:
-            self.assertEqual(
-                "/active/conda/bin/samtools",
-                self.comparator._samtools(configured),
-            )
-        finally:
-            if previous is None:
-                os.environ.pop("FLORA_SAMTOOLS", None)
-            else:
-                os.environ["FLORA_SAMTOOLS"] = previous
+    indexed_bam = WORKFLOW_FIXTURES / "single/oracles/full/output/alignment/fixture_single.aligned.sorted.bam"
+
+    def test_legacy_samtools_settings_use_active_pysam_without_launching_programs(self):
+        # A missing pinned installation and a caller override must both work
+        # on machines with only the Python dependency installed.
+        with mock.patch.dict(os.environ, PATH="", FLORA_SAMTOOLS="/active/conda/bin/samtools"), \
+                mock.patch.object(subprocess, "run") as run:
+            for name in (".conda-env/bin/samtools", "samtools", None):
+                with self.subTest(name=name):
+                    rows = self.comparator._bam_records(self.indexed_bam, {"samtools": name})
+                    self.assertTrue(any(line.startswith("@SQ") for line in rows))
+                    self.assertFalse(any(line.startswith("@PG") for line in rows))
+                    self.assertTrue(any(not line.startswith("@") for line in rows))
+            run.assert_not_called()
+
+    def test_samtools_override_cannot_select_a_relative_program(self):
+        for name in ("./samtools", "bin/samtools", "../bin/samtools"):
+            with self.subTest(name=name), mock.patch.dict(os.environ, FLORA_SAMTOOLS=name):
+                with self.assertRaisesRegex(self.comparator.ComparisonError, "absolute"):
+                    self.comparator._bam_records(self.indexed_bam, {})
 
     def test_manifest_cannot_select_arbitrary_programs(self):
         for program in ("other-tool", "/untrusted/samtools", "../bin/samtools", ["samtools"]):
             with self.subTest(program=program), self.assertRaisesRegex(
                 self.comparator.ComparisonError, "unapproved samtools"
             ):
-                self.comparator._samtools({"samtools": program})
+                self.comparator._bam_records(self.indexed_bam, {"samtools": program})
 
-    def test_samtools_ignores_relative_search_directories_and_rejects_unsafe_tools(self):
+    def test_samtools_ignores_relative_search_directories_and_unsafe_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             tool = root / "samtools"
             tool.touch(mode=0o700)
-            bam = root / "example.bam"
-            bam.touch()
             for search, mode in ((os.path.relpath(root), 0o700), (str(root), 0o702)):
                 tool.chmod(mode)
                 with self.subTest(search=search), mock.patch.dict(os.environ, PATH=search), \
                         mock.patch.object(subprocess, "run") as run:
-                    with self.assertRaisesRegex(self.comparator.ComparisonError, "samtools"):
-                        self.comparator._bam_records(bam, {"samtools": "samtools"})
+                    self.comparator._bam_records(self.indexed_bam, {"samtools": "samtools"})
                     run.assert_not_called()
+
+    def test_bam_validation_requires_a_readable_index_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = Path(tmp) / "example.bam"
+            shutil.copyfile(self.indexed_bam, bam)
+            self.assertEqual(
+                self.comparator._bam_records(self.indexed_bam, {}),
+                self.comparator._bam_records(bam, {"require_index": False}),
+            )
+            with self.assertRaises(self.comparator.ComparisonError):
+                self.comparator._bam_records(bam, {"require_index": True})
+            bam.with_suffix(".bam.bai").write_bytes(b"invalid index")
+            with self.assertRaises(self.comparator.ComparisonError):
+                self.comparator._bam_records(bam, {})
+
+    def test_bam_validation_rejects_truncated_and_invalid_input_without_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bam = Path(tmp) / "example.bam"
+            for data in (b"not a BAM", self.indexed_bam.read_bytes()[:-28]):
+                bam.write_bytes(data)
+                with self.subTest(size=len(data)), self.assertRaises(self.comparator.ComparisonError):
+                    self.comparator._bam_records(bam, {"require_index": False})
+
+    def test_bam_validation_rejects_missing_required_tags(self):
+        with self.assertRaisesRegex(self.comparator.ComparisonError, "missing tags"):
+            self.comparator._bam_records(self.indexed_bam, {"required_tags": ["CB"]})
 
     def test_rejects_embedded_bam_index(self):
         with self.assertRaisesRegex(self.comparator.ComparisonError, "embedded BAM index"):

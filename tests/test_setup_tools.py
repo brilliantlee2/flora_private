@@ -166,17 +166,120 @@ class SetupToolsTests(unittest.TestCase):
             self.assertEqual(cache.read_bytes(), b"external")
             self.assertEqual(list(Path(temp).iterdir()), [cache])
 
+    def test_version_probe_is_limited_to_regular_known_tools(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run") as run:
+            root = Path(tmp).resolve()
+            tool = root / SETUP.BONEFISH
+            other = root / "other"
+            other.touch(mode=0o700)
+            with self.assertRaises(ValueError):
+                SETUP.toolchain.executable_version(other)
+            tool.symlink_to(other)
+            with self.assertRaises(ValueError):
+                SETUP.toolchain.executable_version(tool)
+            tool.unlink()
+            tool.touch()
+            tool.chmod(0o702)
+            with self.assertRaises(ValueError):
+                SETUP.toolchain.executable_version(tool)
+            run.assert_not_called()
+            tool.chmod(0o700)
+            run.return_value.returncode = 0
+            run.return_value.stdout = "bonefish 0.5.0\n"
+            run.return_value.stderr = ""
+            with patch.dict(os.environ, MAKEFLAGS="unsafe", BASH_ENV="startup"):
+                self.assertEqual(SETUP.toolchain.executable_version(tool), "bonefish 0.5.0")
+            self.assertEqual(run.call_args.args[0], [str(tool), "--version"])
+            self.assertFalse(run.call_args.kwargs["shell"])
+            for key in ("BASH_ENV", "MAKEFLAGS"):
+                self.assertNotIn(key, run.call_args.kwargs["env"])
+
+    def test_builder_cannot_be_supplied_by_an_external_assets_directory(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run") as run:
+            root = Path(tmp).resolve()
+            folder = root / "packaging/stringtie_input"
+            folder.mkdir(parents=True)
+            (folder / "build.py").write_text("raise AssertionError('unexpected import')")
+            (folder / "same_start_index.h").touch()
+            with self.assertRaisesRegex(ValueError, "bundled"):
+                SETUP.build_stringtie(root, root, root, root / "build", 2, root / "out")
+            run.assert_not_called()
+
+    def test_build_flags_reject_world_writable_search_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            public = root / "public"
+            public.mkdir()
+            public.chmod(0o777)
+            alias = root / "alias"
+            alias.symlink_to(public)
+            for flags in (f"-I{public}", f"-L {public}", f"-isystem {alias}", f"-Wl,-rpath,{public}",
+                          f"-Wl,-rpath={root}:{alias}", f"-Wl,-rpath -Wl,{public}"):
+                with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "search directory"):
+                    BUILD.toolchain.flag_argv(flags)
+            self.assertEqual(BUILD.toolchain.flag_argv(f"-I{root}"), [f"-I{root}"])
+
+    def test_unsafe_install_directory_is_rejected_before_build_and_on_publication(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(SETUP, "build_stringtie") as build:
+            root = Path(tmp).resolve()
+            assets, archives = self.fixtures(root)
+            tools, stage = root / "tools", root / "stage"
+            bin_dir = tools / "bin"
+            bin_dir.mkdir(parents=True)
+            stage.mkdir()
+            (stage / SETUP.BONEFISH).write_text("new")
+            (stage / SETUP.RECEIPT).write_text("new")
+            for directory in (tools, bin_dir):
+                directory.chmod(0o777)
+                with self.subTest(directory=directory), self.assertRaisesRegex(ValueError, "directory"):
+                    SETUP.install(tools, archives, 1, assets, "linux-x86_64")
+                build.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "directory"):
+                    SETUP.publish(stage, bin_dir, tools / SETUP.RECEIPT, (SETUP.BONEFISH,))
+                self.assertFalse((bin_dir / SETUP.BONEFISH).exists())
+                directory.chmod(0o755)
+
+    def test_embedded_builder_reports_bad_directories_to_installer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "whitespace"):
+                BUILD.main(["--build-root", str(Path(tmp) / "bad root")], installed=True)
+
+    @unittest.skipUnless(os.environ.get("STRINGTIE_INPUT_ARCHIVE"), "set STRINGTIE_INPUT_ARCHIVE")
+    def test_prepare_only_records_builder_and_toolchain_without_child_process(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("subprocess.Popen") as launch:
+            root = Path(tmp).resolve() / "prepared"
+            BUILD.main(["--prepare-only", "--archive", os.environ["STRINGTIE_INPUT_ARCHIVE"],
+                        "--build-root", str(root)])
+            launch.assert_not_called()
+            info = json.loads((root / "build-provenance.json").read_text())
+            self.assertEqual(info["commands"], [])
+            self.assertEqual(info["builder_sha256"], BUILD.sha256(Path(BUILD.__file__)))
+            self.assertEqual(info["toolchain_sha256"], BUILD.sha256(Path(BUILD.toolchain.__file__)))
+
+    def test_native_build_rejects_dependency_directory_alias_before_make(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run") as run:
+            root = Path(tmp).resolve()
+            build = root / "build"
+            build.mkdir()
+            alias = build / "dependency"
+            alias.symlink_to(root, target_is_directory=True)
+            with patch.object(BUILD.toolchain, "build_tool", side_effect=lambda name, search: "/bin/" + name):
+                plan = BUILD.toolchain.StringTieBuild(build, 2, "cc", "c++")
+            with self.assertRaisesRegex(ValueError, "directory"):
+                list(plan.compile(alias, build, build))
+            run.assert_not_called()
+
     def test_make_assignments_reject_shell_syntax_and_unexpected_tools(self):
         for compiler in ("", "sh", "python3", "cc; other", "cc $(other)", "cc\nother", "g++ -fplugin=foreign"):
             with self.subTest(compiler=compiler), self.assertRaises(ValueError):
-                BUILD.compiler_argv(compiler)
+                BUILD.toolchain.compiler_argv(compiler)
         for value in ("-g $(shell other)", "-Ipath && other", "-Wl,-plugin,foreign", "@args"):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                BUILD.build_flags({"CPPFLAGS": value})
-        with patch.object(BUILD, "build_tool", side_effect=lambda name, search: "/bin/" + name):
-            self.assertEqual(BUILD.compiler_argv("ccache x86_64-conda-linux-gnu-c++ -O3"),
+                BUILD.toolchain.build_flags({"CPPFLAGS": value})
+        with patch.object(BUILD.toolchain, "build_tool", side_effect=lambda name, search: "/bin/" + name):
+            self.assertEqual(BUILD.toolchain.compiler_argv("ccache x86_64-conda-linux-gnu-c++ -O3"),
                              ["/bin/ccache", "/bin/x86_64-conda-linux-gnu-c++", "-O3"])
-        self.assertEqual(BUILD.flag_argv("'-I/path with space' -Wl,-rpath,/lib"),
+        self.assertEqual(BUILD.toolchain.flag_argv("'-I/path with space' -Wl,-rpath,/lib"),
                          ["-I/path with space", "-Wl,-rpath,/lib"])
 
     def test_build_environment_filters_make_overrides_and_unsafe_search_paths(self):
@@ -193,7 +296,7 @@ class SetupToolsTests(unittest.TestCase):
                         "BASH_ENV": "startup", "LD_PRELOAD": "module", "PYTHONPATH": "local",
                         "CCACHE_PREFIX": "wrapper", "UNRELATED_SECRET": "private"}
             with patch.dict(os.environ, settings, clear=True):
-                env = SETUP.build_environment()
+                env = SETUP.toolchain.build_environment()
                 self.assertEqual(env["PATH"], str(controlled))
                 for key in ("CXX", "CFLAGS", "SDKROOT", "CONDA_PREFIX"):
                     self.assertEqual(env[key], settings[key])
@@ -201,6 +304,71 @@ class SetupToolsTests(unittest.TestCase):
                             "CCACHE_PREFIX", "UNRELATED_SECRET"):
                     self.assertNotIn(key, env)
                 self.assertEqual(os.environ["PATH"], path)
+
+    def test_compiler_and_wrapper_reject_relative_paths_with_directories(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "ccache").touch(mode=0o755)
+            for compiler in ("./cc", "bin/clang++", "../bin/g++", "./ccache cc", "ccache ./cc"):
+                with self.subTest(compiler=compiler), self.assertRaisesRegex(ValueError, "absolute"):
+                    BUILD.toolchain.compiler_argv(compiler, str(root))
+
+    def test_bare_compiler_and_wrapper_use_filtered_search_directories(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            public = root / "public"
+            public.mkdir()
+            public.chmod(0o777)
+            for directory in (public, root):
+                (directory / "ccache").touch(mode=0o755)
+                (directory / "clang").touch(mode=0o755)
+                (directory / "clang++").symlink_to("clang")
+            search = os.pathsep.join(("", ".", str(public), str(root)))
+            self.assertEqual(BUILD.toolchain.compiler_argv("ccache clang++ -O2", search),
+                             [str(root / "ccache"), str(root / "clang++"), "-O2"])
+            (root / "clang").chmod(0o644)
+            with self.assertRaises(ValueError):
+                BUILD.toolchain.compiler_argv(str(root / "clang++"))
+
+    def test_conda_prefix_and_derived_directories_must_be_safe(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(SETUP.platform, "system", return_value="Linux"):
+            root = Path(temp)
+            prefix = root / "conda"
+            (prefix / "include").mkdir(parents=True)
+            (prefix / "lib").mkdir()
+            alias = root / "alias"
+            alias.symlink_to(prefix)
+            with patch.dict(os.environ, {"CONDA_PREFIX": str(alias)}, clear=True):
+                (prefix / "lib").chmod(0o777)
+                env = SETUP.toolchain.build_environment()
+                self.assertEqual(env["CPPFLAGS"], f"-I{alias / 'include'}")
+                self.assertNotIn("LDFLAGS", env)
+                prefix.chmod(0o777)
+                env = SETUP.toolchain.build_environment()
+                self.assertNotIn("CONDA_PREFIX", env)
+                self.assertNotIn("CPPFLAGS", env)
+                os.environ["CONDA_PREFIX"] = "."
+                self.assertNotIn("CONDA_PREFIX", SETUP.toolchain.tool_environment())
+
+    def test_homebrew_preserves_xz_alias_but_skips_writable_directories(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(SETUP.platform, "system", return_value="Darwin"):
+            root = Path(temp)
+            xz = root / "Cellar" / "xz"
+            (xz / "lib").mkdir(parents=True)
+            (xz / "include").mkdir()
+            (root / "opt").mkdir()
+            alias = root / "opt" / "xz"
+            alias.symlink_to(xz)
+            with patch.dict(os.environ, {"HOMEBREW_PREFIX": str(root)}, clear=True):
+                (xz / "include").chmod(0o777)
+                env = SETUP.toolchain.build_environment()
+                self.assertNotIn("CPPFLAGS", env)
+                self.assertIn(f"-L{alias / 'lib'}", env["LDFLAGS"])
+                for directory in (xz, root / "opt", root):
+                    with self.subTest(directory=directory):
+                        directory.chmod(0o777)
+                        self.assertNotIn(str(alias), SETUP.toolchain.build_environment().get("LDFLAGS", ""))
+                        directory.chmod(0o755)
 
     def test_compiler_path_preserves_alias_but_rejects_world_writable_tools(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -210,10 +378,10 @@ class SetupToolsTests(unittest.TestCase):
             program.chmod(0o755)
             alias = root / "clang++"
             alias.symlink_to(program)
-            self.assertEqual(BUILD.compiler_argv(str(alias)), [str(alias)])
+            self.assertEqual(BUILD.toolchain.compiler_argv(str(alias)), [str(alias)])
             program.chmod(0o777)
             with self.assertRaises(ValueError):
-                BUILD.compiler_argv(str(alias))
+                BUILD.toolchain.compiler_argv(str(alias))
 
     def test_archive_accepts_pinned_input_alias_and_rejects_moved_target(self):
         with tempfile.TemporaryDirectory() as temp:

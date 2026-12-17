@@ -1,24 +1,19 @@
 """Offline contracts and compiled candidate-index regressions; no runtime wiring."""
 
-import importlib.util
 import contextlib
 import io
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-PACKAGE = ROOT / "packaging/stringtie_input"
+if __package__:
+    from .stringtie_harness import PACKAGE, compile_test, load_builder as builder, run_lookup
+else:
+    from stringtie_harness import PACKAGE, compile_test, load_builder as builder, run_lookup
 
-
-def builder():
-    spec = importlib.util.spec_from_file_location("stringtie_input_builder", PACKAGE / "build.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+ROOT = PACKAGE.parents[1]
 
 
 class BuilderTests(unittest.TestCase):
@@ -37,8 +32,8 @@ class BuilderTests(unittest.TestCase):
 
     def test_build_flags_keep_environment_prefixes(self):
         mod = builder()
-        flags = mod.build_flags({"CPPFLAGS": "-I/conda/include", "CFLAGS": "-O2 -fPIC",
-                                 "CXXFLAGS": "-O3 -fPIC", "LDFLAGS": "-L/conda/lib -Wl,-rpath,/conda/lib"})
+        flags = mod.toolchain.build_flags({"CPPFLAGS": "-I/conda/include", "CFLAGS": "-O2 -fPIC",
+                                           "CXXFLAGS": "-O3 -fPIC", "LDFLAGS": "-L/conda/lib -Wl,-rpath,/conda/lib"})
         self.assertIn("-I/conda/include", flags["cppflags"])
         self.assertIn("-O2 -fPIC", flags["cflags"])
         self.assertIn("-O3 -fPIC", flags["cxxflags"])
@@ -79,17 +74,11 @@ class BuilderTests(unittest.TestCase):
         compiler = os.environ.get("CXX", "c++")
         if not shutil.which(compiler):
             self.skipTest("C++11 compiler unavailable")
-        mod = builder()
-        env = mod.setup_tools.tool_environment()
-        cxx = mod.compiler_argv(compiler, env["PATH"])
         with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp).resolve() / "index-test"
-            subprocess.run([*cxx, "-std=c++11", "-O2", "-Wall", "-Wextra", "-Werror",
-                            "-I", str(PACKAGE), str(PACKAGE / "tests/same_start.cpp"),
-                            "-o", str(exe)], env=env, shell=False, check=True)
+            exe = compile_test(Path(tmp), "index")
             self.assertTrue(exe.is_file() and not exe.is_symlink())
-            result = subprocess.run([str(exe)], env=env, shell=False, check=True, text=True, capture_output=True)
-            self.assertIn("candidate regressions passed", result.stdout)
+            result = run_lookup(exe, "indexed")
+            self.assertIn(b"candidate regressions passed", result.stdout)
 
 
 if __name__ == "__main__":

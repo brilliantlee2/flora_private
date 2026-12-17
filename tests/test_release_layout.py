@@ -35,6 +35,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             "runtime_manifest.json",
             "runtime-tools.json",
             "packaging/setup_tools.py",
+            "packaging/toolchain.py",
             "vendor/edlib_rs-0.1.2/Cargo.toml",
             "vendor/rust-htslib/Cargo.toml",
         ]:

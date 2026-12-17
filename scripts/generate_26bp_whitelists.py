@@ -12,6 +12,7 @@ else:
     from scripts import flora_io
 
 
+SHEET_NS = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 VALID_BC_RE = re.compile(r"^[ACGT]{10}$")
 
 
@@ -64,10 +65,9 @@ def _xlsx_shared_strings(zf):
     if "xl/sharedStrings.xml" not in zf.namelist():
         return []
     root = _xlsx_xml(zf, "xl/sharedStrings.xml")
-    ns = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     values = []
-    for item in root.findall("x:si", ns):
-        texts = [node.text or "" for node in item.findall(".//x:t", ns)]
+    for item in root.findall("x:si", SHEET_NS):
+        texts = [node.text or "" for node in item.findall(".//x:t", SHEET_NS)]
         values.append("".join(texts))
     return values
 
@@ -77,15 +77,14 @@ def read_xlsx_barcodes(path, sequence_column_name="序列"):
         shared_strings = _xlsx_shared_strings(zf)
         sheet_name = "xl/worksheets/sheet1.xml"
         root = _xlsx_xml(zf, sheet_name)
-    ns = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 
     rows = []
-    for row in root.findall(".//x:sheetData/x:row", ns):
+    for row in root.findall(".//x:sheetData/x:row", SHEET_NS):
         values = {}
-        for cell in row.findall("x:c", ns):
+        for cell in row.findall("x:c", SHEET_NS):
             ref = cell.attrib.get("r", "")
             col = re.sub(r"\d+", "", ref)
-            value_node = cell.find("x:v", ns)
+            value_node = cell.find("x:v", SHEET_NS)
             if value_node is None:
                 value = ""
             elif cell.attrib.get("t") == "s":

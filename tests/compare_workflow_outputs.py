@@ -11,9 +11,7 @@ import json
 import math
 import os
 import re
-import shutil
 import stat
-import subprocess
 from pathlib import Path, PurePosixPath
 
 
@@ -195,69 +193,40 @@ def _canonical_text(path: Path, roots: tuple[Path, Path], approved: list[str]) -
     return text
 
 
-def _samtools(metadata: dict) -> str:
-    # A manifest is data. Only the caller can choose a custom executable.
-    configured = metadata.get("samtools")
-    if configured == ".conda-env/bin/samtools":
-        pinned = REPOSITORY_ROOT / ".conda-env/bin/samtools"
-        if pinned.is_file():
-            return str(pinned)
-    elif configured == "samtools":
-        return "samtools"
-    elif configured not in (None, ""):
-        raise ComparisonError("unapproved samtools in manifest")
-    return os.environ.get("FLORA_SAMTOOLS") or "samtools"
-
-
 def _bam_records(path: Path, metadata: dict) -> list[str]:
     # HTSlib interprets this separator as a second, independent index path.
     if "##idx##" in str(path):
         raise ComparisonError("embedded BAM index paths are forbidden")
-    # Do not let the working directory supply an implicit samtools. Explicit
-    # FLORA_SAMTOOLS paths and symlinks from the active environment still work.
-    search = os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p))
-    executable = shutil.which(_samtools(metadata), path=search)
-    if not executable:
-        raise ComparisonError("samtools executable not found")
-    tool = Path(executable).absolute()
-    if not tool.is_file() or any(
-        p.stat().st_mode & stat.S_IWOTH for p in (tool, tool.parent, tool.resolve().parent)
-    ):
-        raise ComparisonError("unsafe samtools executable or directory")
-    samtools = str(tool)
-    path = path.absolute()
-    checks = ([samtools, "quickcheck", "-v", str(path)],)
-    if metadata.get("require_index", True):
-        checks += ([samtools, "idxstats", str(path)],)
-    for command in checks:
-        result = subprocess.run(command, shell=False, text=True, capture_output=True, check=False)
-        if result.returncode:
-            raise ComparisonError(
-                f"BAM validation failed for {path.name}: {result.stderr.strip()}"
-            )
-    result = subprocess.run(
-        [samtools, "view", "-h", "--no-PG", str(path)],
-        shell=False,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode:
-        raise ComparisonError(f"unable to parse BAM: {path.name}")
-    records = []
+    # Validate legacy settings for old manifests and callers. Neither value
+    # selects an executable: BAM comparisons use the active pysam library.
+    if metadata.get("samtools") not in (None, "", "samtools", ".conda-env/bin/samtools"):
+        raise ComparisonError("unapproved samtools in manifest")
+    override = os.environ.get("FLORA_SAMTOOLS", "")
+    if os.path.dirname(override) and not os.path.isabs(override):
+        raise ComparisonError("FLORA_SAMTOOLS must be a tool name or an absolute path")
+
+    import pysam
+
     required_tags = set(metadata.get("required_tags", []))
-    for line in result.stdout.splitlines():
-        if line.startswith("@"):
-            if not line.startswith("@PG"):
-                records.append(line)
-            continue
-        fields = line.split("\t")
-        tags = {field.split(":", 1)[0] for field in fields[11:]}
-        missing = required_tags - tags
-        if missing:
-            raise ComparisonError(f"BAM record is missing tags {sorted(missing)}: {path.name}")
-        records.append(line)
-    return records
+    require_index = metadata.get("require_index", True)
+    try:
+        # Opening checks the header, reference targets and BGZF EOF marker.
+        # Enforce required indexes even when idxstats would fall back to a scan.
+        with pysam.AlignmentFile(path.absolute(), "rb", require_index=require_index) as bam:
+            if not bam.is_bam:
+                raise ComparisonError(f"expected BAM data: {path.name}")
+            if require_index:
+                bam.get_index_statistics()
+            records = [line for line in bam.text.splitlines() if not line.startswith("@PG")]
+            # Match view -h --no-PG, including unmapped records in file order.
+            for record in bam.fetch(until_eof=True):
+                missing = sorted(tag for tag in required_tags if not record.has_tag(tag))
+                if missing:
+                    raise ComparisonError(f"BAM record is missing tags {missing}: {path.name}")
+                records.append(record.to_string())
+            return records
+    except (OSError, ValueError) as error:
+        raise ComparisonError(f"BAM validation failed for {path.name}: {error}") from error
 
 
 def _compare_artifact(expected: Path, actual: Path, artifact: dict, roots: tuple[Path, Path], tolerance: dict):

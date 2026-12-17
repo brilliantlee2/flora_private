@@ -2,8 +2,10 @@
 import argparse
 import re
 import shutil
-import subprocess
+import tempfile
 from pathlib import Path
+
+import pysam
 
 if __name__ in ("__main__", "__mp_main__") and not __package__:
     import flora_io
@@ -127,13 +129,20 @@ def concatenate_text(inputs, output):
 
 
 def run_samtools_faidx(genome_fa: Path):
-    samtools = flora_io.tool_path("samtools")
-    if samtools is None:
+    # Preserve the standalone CLI's optional-index behavior. The executable
+    # on PATH is never invoked; pysam uses its bundled htslib implementation.
+    if flora_io.tool_path("samtools") is None:
         print(f"[WARN] samtools not found; skipped faidx for {genome_fa}")
         return
     genome_fa = flora_io.input_path(genome_fa)
-    flora_io.output_path(str(genome_fa) + ".fai")
-    subprocess.run([samtools, "faidx", str(genome_fa)], check=True, shell=False)
+    destination = flora_io.output_path(str(genome_fa) + ".fai")
+    # Generate the index privately. Only open the final file through the
+    # checked writer once samtools has completed successfully.
+    with tempfile.TemporaryDirectory(prefix="flora-faidx-") as scratch:
+        staged = Path(scratch) / "genome.fa.fai"
+        pysam.faidx("--fai-idx", str(staged), str(genome_fa), catch_stdout=False)
+        with flora_io.open_input(staged) as source, flora_io.open_output(destination, "wb") as output:
+            shutil.copyfileobj(source, output)
 
 
 def write_manifest(out_dir: Path, human_ref_dir: Path, mouse_ref_dir: Path, human_prefix: str, mouse_prefix: str):

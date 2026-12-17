@@ -12,11 +12,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import platform
 import re
-import shlex
 import shutil
-import stat
 import subprocess
 import tarfile
 import tempfile
@@ -37,6 +34,7 @@ def _load_setup_tools():
 
 
 setup_tools = _load_setup_tools()
+toolchain = setup_tools.toolchain
 # Share download locations with setup-tools, but keep independent source
 # digests here for the exact revisions the patch and make targets expect.
 PINS = json.loads((REPOSITORY / "runtime-tools.json").read_text())["stringtie"]
@@ -170,70 +168,7 @@ def obtain(path, spec, fetch):
     return path
 
 
-def flag_argv(value):
-    # GNU Make expands assignments before passing recipes to the shell.
-    # Allow ordinary compiler flags and quoted paths but no Make expansions,
-    # command separators, response files or executable plugin arguments.
-    if not re.fullmatch(r"""[\w /.,+:='\"%-]*""", value):
-        raise ValueError("unsafe build flags")
-    args = shlex.split(value)
-    for arg in args:
-        if arg.startswith(("-fplugin", "-specs", "--specs", "-wrapper", "-B",
-                           "-Xclang", "-Xlinker", "--config", "--ld-path",
-                           "-load", "-fpass-plugin", "-Wl,-plugin", "-Wl,--plugin")):
-            raise ValueError("unexpected compiler or linker option")
-    return args
-
-
-def build_tool(name, search_path):
-    found = shutil.which(name, path=search_path)
-    if not found:
-        raise ValueError(f"Missing build tool: {name}")
-    # Preserve the invocation name (clang++ may be a link to clang).
-    tool = Path(found).absolute()
-    target = tool.resolve(strict=True)
-    if (not target.is_file() or not os.access(target, os.X_OK)
-            or any(p.stat().st_mode & stat.S_IWOTH for p in (tool.parent, target.parent, target))):
-        raise ValueError(f"Unsafe build tool: {tool}")
-    if not re.fullmatch(r"[\w /.,+-]+", str(tool)):
-        raise ValueError("unsafe tool path for Make")
-    return str(tool)
-
-
-def compiler_argv(value, search_path=None):
-    args = flag_argv(value)
-    index = 1 if args and Path(args[0]).name in {"ccache", "sccache"} else 0
-    if len(args) <= index or not re.fullmatch(
-            r"(?:[\w.]+-)*(?:cc|c\+\+|gcc|g\+\+|clang|clang\+\+|icc|icpc|icx|icpx)(?:-?[\d.]+)?",
-            Path(args[index]).name):
-        raise ValueError("expected a C/C++ compiler")
-    if search_path is None:
-        search_path = setup_tools.tool_environment()["PATH"]
-    for i in range(index + 1):
-        args[i] = build_tool(args[i], search_path)
-    return args
-
-
-def run(command, cwd, log, env):
-    print("Building:", " ".join(command), flush=True)
-    with log.open("ab") as stream:
-        subprocess.run(command, cwd=cwd, env=env, shell=False,
-                       stdout=stream, stderr=subprocess.STDOUT, check=True)
-
-
-def build_flags(environment):
-    flags = {
-        "cppflags": environment.get("CPPFLAGS", ""),
-        "cflags": "-g -O3 " + environment.get("CFLAGS", ""),
-        "cxxflags": "-g -O3 " + environment.get("CXXFLAGS", ""),
-        "ldflags": environment.get("LDFLAGS", "-g"),
-    }
-    for value in flags.values():
-        flag_argv(value)
-    return flags
-
-
-def main(argv=None):
+def main(argv=None, *, installed=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-root", type=Path, required=True, help="new directory outside the source repository")
     parser.add_argument("--archive", type=Path, help="verified StringTie source archive")
@@ -244,76 +179,59 @@ def main(argv=None):
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
     parser.add_argument("--cxx", default=os.environ.get("CXX", "c++"))
     args = parser.parse_args(argv)
+
+    def invalid(message):
+        if installed:
+            raise ValueError(message)
+        parser.error(message)
+
     if args.jobs < 1:
-        parser.error("--jobs must be positive")
+        invalid("--jobs must be positive")
     if args.build_root.is_symlink():
-        parser.error("--build-root cannot be a symbolic link")
+        invalid("--build-root cannot be a symbolic link")
     root = args.build_root.resolve()
     if root.exists() or root == REPOSITORY or REPOSITORY in root.parents or root in REPOSITORY.parents:
-        parser.error("--build-root must be a new directory outside this repository")
+        invalid("--build-root must be a new directory outside this repository")
     if not re.fullmatch(r"[\w/.,+-]+", str(root)):
-        parser.error("upstream makefiles require a --build-root without whitespace or shell syntax")
-    env = setup_tools.tool_environment()
-    flags = build_flags(env)
-    if not args.prepare_only:
-        make = build_tool("make", env["PATH"])
-        cc = shlex.join(compiler_argv(args.cc, env["PATH"]))
-        cxx_argv = compiler_argv(args.cxx, env["PATH"])
-        cxx = shlex.join(cxx_argv)
-        env.update(CC=cc, CXX=cxx)
+        invalid("upstream makefiles require a --build-root without whitespace or shell syntax")
+    native = toolchain.StringTieBuild(root, args.jobs, args.cc, args.cxx,
+                                      installed=installed, prepare_only=args.prepare_only)
     # Make paths survive cwd changes; no upstream build scripts are invoked.
     root.mkdir(mode=0o700, parents=True)
     archive = obtain((args.archive or root / "stringtie.tar.gz").absolute(), STRINGTIE, args.fetch)
     stock = extract_verified(archive, root / "stock", STRINGTIE)
     accelerated = extract_verified(archive, root / "accelerated", STRINGTIE)
     apply_accelerator(accelerated)
+    # platform.platform() can spawn system utilities via the caller's PATH.
+    system = os.uname()
     metadata = {"stringtie": STRINGTIE, "libdeflate": LIBDEFLATE,
-                "patch": "same-start-candidate-index-v1", "platform": platform.platform(),
+                "patch": "same-start-candidate-index-v1",
+                "platform": "-".join((system.sysname, system.release, system.machine)),
                 "lookup_control": {"variable": "STRINGTIE_INPUT_LOOKUP", "default": "indexed",
                                    "linear": "upstream reverse loop in the same binary",
                                    "unknown": "linear"},
                 "index_sha256": sha256(HERE / "same_start_index.h"),
                 "builder_sha256": sha256(Path(__file__)),
+                "toolchain_sha256": sha256(Path(toolchain.__file__)),
                 "upstream_file_sha256": SOURCE_HASHES,
                 "patched_file_sha256": {name: sha256(accelerated / name) for name in SOURCE_HASHES},
                 "system_compression_libraries": ["zlib", "bzip2", "lzma"],
-                "flags": flags,
-                "commands": [], "binaries": {}}
+                "flags": native.flags,
+                "commands": native.commands, "binaries": {}}
     if not args.prepare_only:
         dependency_archive = obtain((args.libdeflate_archive or root / "libdeflate.tar.gz").absolute(), LIBDEFLATE, args.fetch)
         dependency = extract_verified(dependency_archive, root / "dependency", LIBDEFLATE)
-        command = [make, f"-j{args.jobs}", "libdeflate.a", f"CC={cc}",
-                   f"CPPFLAGS={flags['cppflags']}", f"CFLAGS={flags['cflags']}"]
-        metadata["commands"].append(command)
-        run(command, dependency, root / "dependency.log", env)
-        for name, source in [("stock", stock), ("same-start", accelerated)]:
-            # This explicit target bypasses upstream build_lib.sh (which fetches dependencies).
-            command = [make, f"-j{args.jobs}", "lib-static", f"CC={cc}",
-                       f"CPPFLAGS=-I{dependency} {flags['cppflags']}",
-                       f"CFLAGS={flags['cflags']} -Wall -fvisibility=hidden -DHAVE_LIBDEFLATE -DHAVE_LIBLZMA",
-                       f"LDFLAGS={flags['ldflags']}"]
-            metadata["commands"].append(command)
-            run(command, source / "htslib", root / f"{name}.log", env)
-            command = [make, f"-j{args.jobs}", "release", f"CXX={cxx}", f"LINKER={cxx}",
-                       "LIBBZ2=-lbz2", "LIBLZMA=-llzma", f"LIBDEFLATE={dependency / 'libdeflate.a'}"]
-            # Upstream appends its required C++ flags to environment CXXFLAGS,
-            # but ignores CPPFLAGS. Fold both into its environment, not a make
-            # command-line CXXFLAGS override (which would suppress BASEFLAGS).
-            metadata["commands"].append(command)
-            release_env = dict(env, CXXFLAGS=f"{flags['cxxflags']} {flags['cppflags']}",
-                               LDFLAGS=flags["ldflags"])
-            run(command, source, root / f"{name}.log", release_env)
+        for name, binary in native.compile(dependency, stock, accelerated):
             output = root / f"stringtie-2.2.2-{name}"
-            binary = source / "stringtie"
             if not binary.is_file() or binary.is_symlink() or output.is_symlink() or output.exists():
                 raise ValueError("expected a newly built regular StringTie executable")
             shutil.copy2(binary, output)
-            version = subprocess.check_output([str(output), "--version"], env=env, shell=False, text=True).strip()
+            version = toolchain.executable_version(output)
             if version != "2.2.2":
                 raise ValueError(f"unexpected binary version: {version}")
             metadata["binaries"][name] = {"path": str(output), "sha256": sha256(output), "version": version,
                                           "patched": name != "stock"}
-        metadata["compiler"] = subprocess.check_output(cxx_argv + ["--version"], env=env, shell=False, text=True).splitlines()[0]
+        metadata["compiler"] = native.compiler_version()
     (root / "build-provenance.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(json.dumps(metadata["binaries"], indent=2))
     return 0
@@ -322,5 +240,5 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
         raise SystemExit(f"StringTie optional build failed: {error}; inspect build-root logs")

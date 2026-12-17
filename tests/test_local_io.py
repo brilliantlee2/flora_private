@@ -181,12 +181,58 @@ class LocalIOTests(unittest.TestCase):
         fasta = self.root / "-file with space.fa"
         fasta.touch()
         search = os.pathsep.join([".", "", str(unsafe), str(safe)])
-        with patch.dict(os.environ, PATH=search), patch.object(
-            build_mixed_species_reference.subprocess, "run"
-        ) as run:
+        index = Path(str(fasta) + ".fai")
+
+        fasta.write_text(">chr1\nACTG\n>chr2\nTG\n")
+        with patch.dict(os.environ, PATH=search), patch("subprocess.run") as run:
+            self.assertEqual(flora_io.tool_path("samtools"), str(safe / "samtools"))
             build_mixed_species_reference.run_samtools_faidx(fasta)
-            self.assertEqual(run.call_args.args[0], [str(safe / "samtools"), "faidx", str(fasta)])
-            self.assertIs(run.call_args.kwargs["shell"], False)
+            run.assert_not_called()
+            self.assertEqual(index.read_bytes(), b"chr1\t4\t6\t4\t5\nchr2\t2\t17\t2\t3\n")
+
+    def test_faidx_preserves_skip_if_samtools_is_unavailable(self):
+        genome = self.root / "genome.fa"
+        genome.write_text(">one\nACTG\n")
+        with patch.dict(os.environ, PATH=""), contextlib.redirect_stdout(io.StringIO()) as log:
+            build_mixed_species_reference.run_samtools_faidx(genome)
+        self.assertIn("skipped faidx", log.getvalue())
+        self.assertFalse(Path(str(genome) + ".fai").exists())
+
+    def test_faidx_does_not_follow_replaced_destination(self):
+        genome = self.root / "genome.fa"
+        genome.touch()
+        keep = self.root / "keep"
+        keep.write_bytes(b"unchanged")
+        index = self.root / "genome.fa.fai"
+
+        def swap(index_option, staged, source, **kwargs):
+            self.assertEqual(index_option, "--fai-idx")
+            Path(staged).write_bytes(b"test index")
+            index.symlink_to(keep)
+
+        with patch.object(flora_io, "tool_path", return_value="/usr/bin/samtools"), patch.object(
+            build_mixed_species_reference.pysam, "faidx", side_effect=swap
+        ), self.assertRaises(ValueError):
+            build_mixed_species_reference.run_samtools_faidx(genome)
+        self.assertTrue(index.is_symlink())
+        self.assertEqual(keep.read_bytes(), b"unchanged")
+
+    def test_failed_faidx_keeps_existing_index_and_removes_partial_file(self):
+        genome = self.root / "genome.fa"
+        genome.touch()
+        index = self.root / "genome.fa.fai"
+        index.write_bytes(b"previous")
+
+        def fail(index_option, staged, source, **kwargs):
+            Path(staged).write_bytes(b"partial")
+            raise OSError("index failed")
+
+        with patch.object(flora_io, "tool_path", return_value="/usr/bin/samtools"), patch.object(
+            build_mixed_species_reference.pysam, "faidx", side_effect=fail
+        ) as run, self.assertRaises(OSError):
+            build_mixed_species_reference.run_samtools_faidx(genome)
+        self.assertFalse(Path(run.call_args.args[1]).parent.exists())
+        self.assertEqual(index.read_bytes(), b"previous")
 
     def test_derived_names_and_output_links_cannot_escape(self):
         for name in ("", ".", "..", "../other", "/absolute", "a/b", "a\\b", "a\nb"):
@@ -228,19 +274,86 @@ class LocalIOTests(unittest.TestCase):
         self.assertEqual(output.read_text(), "previous\n")
         self.assertEqual(list(self.root.iterdir()), [output])
 
-    def test_bedtools_errors_clean_up_and_bam_path_is_one_argument(self):
-        bam = self.root / "-reads with spaces.bam"
-        bam.touch()
-        tool = self.root / "bedtools"
-        tool.touch(mode=0o755)
-        with patch.dict(os.environ, PATH=str(self.root)), patch.object(
-            assign_transcripts.subprocess, "run", side_effect=OSError
-        ) as runner:
-            with self.assertRaises(OSError):
-                with assign_transcripts.bam_to_split_bed(bam):
-                    self.fail("failed conversion returned a BED path")
-        self.assertEqual(runner.call_args.args[0], [str(tool), "bamtobed", "-split", "-i", str(bam)])
-        self.assertFalse(Path(runner.call_args.kwargs["stdout"].name).exists())
+    def _split_bam(self, records):
+        import pysam
+
+        path = self.root / "-reads with spaces.bam"
+        with pysam.AlignmentFile(str(path), "wb", header={"SQ": [{"SN": "chr1", "LN": 2000}]}) as bam:
+            for name, cigar, flag in records:
+                read = pysam.AlignedSegment(bam.header)
+                read.query_name = name
+                read.reference_id = 0
+                read.reference_start = 100
+                read.flag = flag
+                read.mapping_quality = 237
+                read.cigarstring = cigar
+                bam.write(read)
+        return path
+
+    def test_split_bam_matches_split_bed6_across_chunk_boundaries(self):
+        # Expected blocks from bedtools 2.31.1 bamtobed -split.
+        bam = self._split_bam([
+            ("a", "1H2S5M2D5M2I3=3X1P2N4M1S", 0x40),
+            ("b", "3N2M3N4N5M1N", 0x80 | 0x10 | 0x100),
+            ("c", "4S", 0x800),
+            ("ignored", "5M", 4),
+        ])
+        expected = [
+            ("a/1", 100, 118, "+"), ("a/1", 120, 124, "+"),
+            ("b/2", 100, 100, "-"), ("b/2", 103, 105, "-"), ("b/2", 108, 108, "-"),
+            ("b/2", 112, 117, "-"), ("b/2", 118, 118, "-"), ("c", 100, 100, "+"),
+        ]
+        for size in (1, 3, 100):
+            with self.subTest(chunk_size=size), patch.dict(os.environ, PATH=""):
+                chunks = list(assign_transcripts.iter_bed_chunks(bam, size))
+                rows = [row for frame in chunks for row in frame.itertuples(index=False)]
+                self.assertEqual([(r.name, r.start, r.end, r.strand) for r in rows], expected)
+                self.assertTrue(all(r.score == 237 and r.chrom == "chr1" for r in rows))
+                self.assertEqual([r.block_index for r in rows], list(range(len(expected))))
+                self.assertEqual(sum("b/2" in frame.name.values for frame in chunks), 1)
+
+    def test_split_bam_keeps_empty_input_empty(self):
+        self.assertEqual(list(assign_transcripts.iter_bed_chunks(self._split_bam([]), 2)), [])
+
+    def test_split_bam_closes_checked_input_and_preserves_output_on_failure(self):
+        from types import SimpleNamespace
+
+        bam = self._split_bam([("ok", "4M", 0), ("bad", "1M2B1M", 0)])
+        gtf = self.root / "tx.gtf"
+        gtf.write_text('chr1\ttest\texon\t1\t320\t.\t+\t.\tgene_id "a"; transcript_id "b";\n')
+        output = self.root / "previous.tsv"
+        output.write_bytes(b"preserve")
+        args = SimpleNamespace(bam=bam, gtf=gtf, output=output, chunk_size=1, mapq=0)
+        open_input = flora_io.open_input
+        checked = []
+
+        def track(path, *args, **kwargs):
+            handle = open_input(path, *args, **kwargs)
+            if path == bam:
+                checked.append(handle)
+            return handle
+
+        with patch.object(assign_transcripts, "init_logger"), patch.object(flora_io, "open_input", track):
+            with self.assertRaisesRegex(ValueError, "CIGAR"):
+                assign_transcripts.main(args)
+            self.assertTrue(checked and all(handle.closed for handle in checked))
+            self.assertEqual(output.read_bytes(), b"preserve")
+            args.output = bam
+            with self.assertRaisesRegex(ValueError, "input"):
+                assign_transcripts.main(args)
+
+    def test_split_bam_failure_without_usable_transcripts_preserves_output(self):
+        from types import SimpleNamespace
+
+        bam = self._split_bam([("bad", "1M2B1M", 0)])
+        gtf = self.root / "tx.gtf"
+        gtf.write_text('chr1\ttest\texon\t1\t320\t.\t+\t.\tgene_id "a";\n')
+        output = self.root / "previous.tsv"
+        output.write_bytes(b"preserve")
+        args = SimpleNamespace(bam=bam, gtf=gtf, output=output, chunk_size=1, mapq=0)
+        with patch.object(assign_transcripts, "init_logger"), self.assertRaisesRegex(ValueError, "CIGAR"):
+            assign_transcripts.main(args)
+        self.assertEqual(output.read_bytes(), b"preserve")
 
     def test_merge_failure_preserves_preexisting_files(self):
         output = self.root / "reads.bam"

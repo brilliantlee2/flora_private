@@ -775,7 +775,7 @@ print(tools.expanduser().resolve() / "bin")
     echo "[ERROR] --genome-mmi requires a readable, nonempty file: ${GENOME_MMI}" >&2
     exit 1
   fi
-  if [[ "${FEATURE_BACKEND}" == legacy && ( "${GENE_TAGGING_BACKEND}" != rust || "${SKIP_ISOFORM}" -eq 0 ) ]]; then
+  if [[ "${FEATURE_BACKEND}" == legacy && "${GENE_TAGGING_BACKEND}" != rust ]]; then
     require_cmd bedtools
   fi
   if [[ "${FEATURE_BACKEND}" == ont ]]; then

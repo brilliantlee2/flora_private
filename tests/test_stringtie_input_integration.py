@@ -1,54 +1,40 @@
 """Actual release binaries and processRead state, opt in via STRINGTIE_INPUT_BUILD."""
 
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
 import random
-import stat
 import subprocess
 import tempfile
 import time
 import unittest
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-PACKAGE = ROOT / "packaging/stringtie_input"
-
-
-def load_builder():
-    spec = importlib.util.spec_from_file_location("stringtie_input_builder", PACKAGE / "build.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def checked_executable(binary):
-    binary = binary.absolute()
-    if (binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK)
-            or (binary.parent.stat().st_mode | binary.stat().st_mode) & stat.S_IWOTH):
-        raise ValueError(f"unsafe test executable or directory: {binary}")
-    return binary
-
-
-def run_lookup(binary, lookup, *args):
-    if lookup not in ("linear", "indexed"):
-        raise ValueError("invalid StringTie lookup mode")
-    binary = checked_executable(binary)
-    return subprocess.run(
-        [str(binary), *args], env=dict(os.environ, STRINGTIE_INPUT_LOOKUP=lookup),
-        shell=False, check=True, capture_output=True, timeout=120,
-    )
+if __package__:
+    from .stringtie_harness import compile_test, load_builder, run_lookup
+else:
+    from stringtie_harness import compile_test, load_builder, run_lookup
 
 
 class LookupSecurityTests(unittest.TestCase):
+    def test_lookup_isolates_the_child_environment(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run") as run:
+            binary = Path(tmp) / "stringtie-2.2.2-stock"
+            binary.touch(mode=0o700)
+            with mock.patch.dict(os.environ, BASH_ENV="startup", UNRELATED_SECRET="private"):
+                run_lookup(binary, "linear", "--version")
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["STRINGTIE_INPUT_LOOKUP"], "linear")
+            for name in ("BASH_ENV", "UNRELATED_SECRET"):
+                self.assertFalse(name in env, name)
+
     def test_lookup_rejects_world_writable_binary(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run") as run:
-            binary = Path(tmp) / "stringtie"
+            binary = Path(tmp) / "stringtie-2.2.2-stock"
             binary.touch()
             binary.chmod(0o702)
-            with self.assertRaisesRegex(ValueError, "test executable"):
+            with self.assertRaisesRegex(ValueError, "Unsafe executable"):
                 run_lookup(binary, "linear", "--version")
             run.assert_not_called()
 
@@ -122,9 +108,9 @@ class ReleaseParityTests(unittest.TestCase):
         cls.cached = cls.build / "stringtie-2.2.2-same-start"
         cls.metadata = json.loads((cls.build / "build-provenance.json").read_text())
         for name, binary in (("stock", cls.stock), ("same-start", cls.cached)):
-            checked_executable(binary)
+            cls.builder.toolchain.checked_executable(binary)
             cls.builder.verify(binary, cls.metadata["binaries"][name]["sha256"])
-            if subprocess.check_output([str(binary), "--version"], text=True).strip() != "2.2.2":
+            if cls.builder.toolchain.executable_version(binary) != "2.2.2":
                 raise AssertionError(f"unexpected version: {binary}")
 
     def modes(self):
@@ -135,24 +121,8 @@ class ReleaseParityTests(unittest.TestCase):
             root = Path(tmp)
             bam = root / "state.bam"
             count = make_bam(self.pysam, bam, adversarial=True)
-            harnesses = []
-            dependency = next((self.build / "dependency").glob("libdeflate-*/libdeflate.a"))
-            cxx = self.builder.compiler_argv(os.environ.get("CXX", "c++"))
-            flags = self.metadata.get("flags", {})
-            cppflags = self.builder.flag_argv(flags.get("cppflags", ""))
-            ldflags = self.builder.flag_argv(flags.get("ldflags", ""))
-            for name in ("stock", "accelerated"):
-                source = self.build / name / "stringtie-2.2.2"
-                includes = ["-I" + str(source), "-I" + str(source / "gclib"), "-I" + str(source / "htslib")]
-                main = root / (name + "-main.o")
-                command = cxx + ["-std=c++11", "-O3", "-pthread", "-fsigned-char"] + includes + cppflags
-                subprocess.run(command + ["-Dmain=stringtie_original_main", "-c", str(source / "stringtie.cpp"), "-o", str(main)], check=True, capture_output=True)
-                exe = root / (name + "-process-read")
-                objects = list((source / "gclib").glob("*.o")) + [source / (n + ".o") for n in ("rlink", "tablemaker", "tmerge")]
-                subprocess.run(command + [str(PACKAGE / "tests/process_read.cpp"), str(main)] + [str(p) for p in objects]
-                               + [str(source / "htslib/libhts.a"), str(dependency), "-lz", "-lbz2", "-llzma", "-lm"]
-                               + ldflags + ["-o", str(exe)], check=True, capture_output=True)
-                harnesses.append(exe)
+            harnesses = [compile_test(root, variant, build=self.build, flags=self.metadata.get("flags", {}))
+                         for variant in ("stock", "accelerated")]
             for mode in ("short", "long", "mixed", "unitig", "nomulti"):
                 expected = None
                 for exe, lookup in [(harnesses[0], "linear"), (harnesses[1], "linear"), (harnesses[1], "indexed")]:

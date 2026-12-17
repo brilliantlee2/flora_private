@@ -1,10 +1,11 @@
-use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
 
-use anyhow::{bail, Context, Result};
-use rust_htslib::bam;
+use anyhow::{bail, ensure, Context, Result};
+use rust_htslib::bam::{self, Read};
 use rustc_hash::FxHashMap as HashMap;
 
 #[derive(Clone, Debug)]
@@ -229,10 +230,19 @@ pub fn parse_bed6_line(line: &str) -> Option<BedRecord> {
 
 /// Reproduce the default, unsplit `bedtools bamtobed` BED6 projection.
 pub fn bed_record_from_bam(record: &bam::Record, header: &bam::HeaderView) -> Option<BedRecord> {
+    let mut block = bed_record_start(record, header)?;
+    block.end = u32::try_from(record.cigar().end_pos()).ok()?;
+    Some(block)
+}
+
+fn bed_record_start(record: &bam::Record, header: &bam::HeaderView) -> Option<BedRecord> {
     if record.is_unmapped() || record.tid() < 0 || record.pos() < 0 {
         return None;
     }
     let tid = record.tid() as u32;
+    if tid >= header.target_count() {
+        return None;
+    }
     let chrom = std::str::from_utf8(header.tid2name(tid)).ok()?.to_string();
     let mut name = String::from_utf8_lossy(record.qname()).to_string();
     if record.is_first_in_template() {
@@ -242,11 +252,10 @@ pub fn bed_record_from_bam(record: &bam::Record, header: &bam::HeaderView) -> Op
         name.push_str("/2");
     }
     let start = u32::try_from(record.pos()).ok()?;
-    let end = u32::try_from(record.cigar().end_pos()).ok()?;
     Some(BedRecord {
         chrom,
         start,
-        end,
+        end: start,
         name,
         score: i32::from(record.mapq()),
         strand: if record.is_reverse() { "-" } else { "+" }.to_string(),
@@ -380,16 +389,143 @@ pub fn assign_transcript(
     }
 }
 
+/// Reproduce `bedtools bamtobed -split` in alignment order. Deletions extend
+/// a block. Only reference skips split it, including empty boundary blocks.
+pub fn emit_split_bed_blocks(
+    record: &bam::Record,
+    header: &bam::HeaderView,
+    mut emit: impl FnMut(BedRecord) -> Result<()>,
+) -> Result<()> {
+    use rust_htslib::htslib as hts;
+
+    if record.is_unmapped() {
+        return Ok(());
+    }
+    let mut block =
+        bed_record_start(record, header).context("invalid mapped BAM reference or position")?;
+    // Read the packed CIGAR directly so an unsupported operation returns an
+    // error instead of panicking during rust-htslib's Cigar conversion.
+    for &cigar in record.raw_cigar() {
+        let len = cigar >> hts::BAM_CIGAR_SHIFT;
+        match cigar & hts::BAM_CIGAR_MASK {
+            hts::BAM_CMATCH | hts::BAM_CDEL | hts::BAM_CEQUAL | hts::BAM_CDIFF => {
+                block.end = block
+                    .end
+                    .checked_add(len)
+                    .context("BAM block end overflow")?;
+            }
+            hts::BAM_CREF_SKIP => {
+                emit(block.clone())?;
+                block.start = block
+                    .end
+                    .checked_add(len)
+                    .context("BAM block start overflow")?;
+                block.end = block.start;
+            }
+            hts::BAM_CINS | hts::BAM_CSOFT_CLIP | hts::BAM_CHARD_CLIP | hts::BAM_CPAD => {}
+            op => bail!("unsupported BAM CIGAR operation {op}"),
+        }
+    }
+    emit(block)
+}
+
+/// Emit split BED6 blocks without materializing the intermediate file.
+pub fn for_each_split_bed_block(
+    path: &Path,
+    mut emit: impl FnMut(BedRecord) -> Result<()>,
+) -> Result<()> {
+    let mut reader = if path == Path::new("-") || path == Path::new("stdin") {
+        bam::Reader::from_stdin()
+    } else {
+        let local_path = std::path::absolute(path)?;
+        ensure!(
+            !local_path.to_string_lossy().contains("##idx##"),
+            "invalid BAM path"
+        );
+        bam::Reader::from_path(&local_path)
+    }
+    .with_context(|| format!("open BAM {}", path.display()))?;
+
+    let mut record = bam::Record::new();
+    while let Some(result) = reader.read(&mut record) {
+        result.with_context(|| format!("read BAM {}", path.display()))?;
+        emit_split_bed_blocks(&record, reader.header(), &mut emit)?;
+    }
+    Ok(())
+}
+
+/// Retain the file-producing API for callers that explicitly request BED6.
 pub fn bedtools_bamtobed_split(bam: &Path, output: &Path) -> Result<()> {
-    let file = File::create(output)?;
-    let status = Command::new("bedtools")
-        .args(["bamtobed", "-split", "-i"])
-        .arg(bam)
-        .stdout(Stdio::from(file))
-        .status()
-        .with_context(|| "run bedtools bamtobed -split")?;
-    if !status.success() {
-        bail!("bedtools bamtobed -split failed with status {status}");
+    write_annotation_output(output, &[bam], |writer| {
+        for_each_split_bed_block(bam, |b| {
+            writeln!(
+                writer,
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                b.chrom, b.start, b.end, b.name, b.score, b.strand
+            )?;
+            Ok(())
+        })
+    })
+}
+
+/// Write the complete annotation before replacing the destination.
+pub fn write_annotation_output(
+    output: &Path,
+    inputs: &[&Path],
+    write: impl FnOnce(&mut BufWriter<&mut File>) -> Result<()>,
+) -> Result<()> {
+    let previous = match fs::symlink_metadata(output) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && !meta.permissions().readonly(),
+                "expected a writable regular output file"
+            );
+            #[cfg(unix)]
+            {
+                ensure!(meta.nlink() == 1, "refusing to replace hard-linked output");
+                for input in inputs {
+                    if let Ok(source) = input.metadata() {
+                        ensure!(
+                            (meta.dev(), meta.ino()) != (source.dev(), source.ino()),
+                            "output would overwrite input {}",
+                            input.display()
+                        );
+                    }
+                }
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+
+    // A read or write error late in the stream must leave the previous TSV intact.
+    let dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    if previous.is_none() {
+        // Use the same creation mode (subject to umask) as File::create.
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut staged = builder
+        .tempfile_in(dir)
+        .with_context(|| format!("stage output in {}", dir.display()))?;
+    {
+        let mut writer = BufWriter::new(staged.as_file_mut());
+        write(&mut writer)?;
+        writer.flush()?;
+    }
+    if let Some(old) = previous {
+        #[cfg(unix)]
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(old.mode() & 0o777))?;
+        staged.persist(output)?;
+    } else {
+        staged.persist_noclobber(output)?;
     }
     Ok(())
 }
@@ -585,6 +721,65 @@ mod tests {
 
         reverse_first.set_unmapped();
         assert!(bed_record_from_bam(&reverse_first, &header).is_none());
+    }
+
+    #[test]
+    fn split_bed_matches_bedtools_split_on_reference_skips_only() {
+        use Cigar::*;
+        let mut record = bam_record(
+            vec![
+                HardClip(3),
+                SoftClip(5),
+                Match(10),
+                Ins(3),
+                Pad(1),
+                Match(5),
+                Del(4),
+                RefSkip(100),
+                Equal(6),
+                Diff(2),
+                HardClip(1),
+            ],
+            100,
+        );
+        record.set_secondary();
+        record.set_last_in_template();
+        record.set_reverse();
+        let mut blocks = Vec::new();
+        emit_split_bed_blocks(&record, &bam_header(), |block| {
+            blocks.push(block);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            blocks.iter().map(|b| (b.start, b.end)).collect::<Vec<_>>(),
+            [(100, 119), (219, 227)]
+        );
+        for block in blocks {
+            assert_eq!(block.chrom, "chr1");
+            assert_eq!(block.name, "read1/2");
+            assert_eq!(block.strand, "-");
+            assert_eq!(block.score, 60);
+        }
+    }
+
+    #[test]
+    fn split_bed_retains_zero_length_blocks_and_ignores_unmapped_reads() {
+        use Cigar::*;
+        let mut record = bam_record(vec![RefSkip(2), RefSkip(3), Match(4), RefSkip(5)], 10);
+        record.set_first_in_template();
+        record.set_last_in_template();
+        record.set_supplementary();
+        let mut spans = Vec::new();
+        emit_split_bed_blocks(&record, &bam_header(), |block| {
+            assert_eq!(block.name, "read1/1/2");
+            spans.push((block.start, block.end));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(spans, [(10, 10), (12, 12), (15, 19), (24, 24)]);
+        record.set_unmapped();
+        emit_split_bed_blocks(&record, &bam_header(), |_| panic!("unmapped block")).unwrap();
     }
 
     #[test]

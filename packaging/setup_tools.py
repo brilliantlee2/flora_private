@@ -4,12 +4,12 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import importlib.util
 from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
 import platform
-import shlex
 import shutil
 import ssl
 import stat
@@ -27,6 +27,18 @@ ASSET_ROOT = Path(__file__).resolve().parents[1]
 BONEFISH = "bonefish"
 STRINGTIE = "stringtie-2.2.2-same-start"
 RECEIPT = "installed-tools.json"
+
+
+def _bundled_module(name, path):
+    if path.is_symlink() or not path.is_file() or path.resolve() != path:
+        raise ImportError(f"Expected a bundled module at {path}")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+toolchain = _bundled_module("flora_toolchain", Path(__file__).resolve().with_name("toolchain" + Path(__file__).suffix))
 
 
 def resolve_tools_dir(explicit):
@@ -60,10 +72,12 @@ def open_regular(path):
         os.close(fd)
 
 
-def link_new_file(source, destination):
+def link_new_file(source, destination, *, installing=False):
     # Anchor publication in the selected directory, even if it is renamed.
     directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        if installing and os.fstat(directory).st_mode & stat.S_IWOTH:
+            raise ValueError(f"Unsafe installation directory: {destination.parent}")
         os.link(source, destination.name, dst_dir_fd=directory, follow_symlinks=False)
     finally:
         os.close(directory)
@@ -144,76 +158,26 @@ def extract_bonefish(archive, name, output):
     output.chmod(0o755)
 
 
-def tool_environment():
-    # Only pass settings needed by the selected toolchain. In particular,
-    # exclude Make overrides, shell startup files, loader hooks and secrets.
-    keys = ("HOME", "USER", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE",
-            "CONDA_PREFIX", "CONDA_BUILD_SYSROOT", "HOMEBREW_PREFIX", "SDKROOT",
-            "MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "CCACHE_DIR", "SCCACHE_DIR",
-            "CC", "CXX", "CPPFLAGS", "CFLAGS", "CXXFLAGS", "LDFLAGS")
-    env = {key: os.environ[key] for key in keys if key in os.environ}
-    for key in ("PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH"):
-        directories = []
-        for entry in os.environ.get(key, "").split(os.pathsep):
-            if not os.path.isabs(entry):
-                continue
-            try:
-                mode = os.stat(entry).st_mode
-            except OSError:
-                continue
-            if stat.S_ISDIR(mode) and not mode & stat.S_IWOTH:
-                directories.append(entry)
-        if directories:
-            env[key] = os.pathsep.join(directories)
-    env.setdefault("PATH", os.defpath)
-    return env
-
-
-def build_environment():
-    env = tool_environment()
-    prefixes = []
-    if conda_prefix := env.get("CONDA_PREFIX"):
-        prefixes.append(Path(conda_prefix))
-    if platform.system() == "Darwin":
-        homebrew_xz = Path(env.get("HOMEBREW_PREFIX") or "/opt/homebrew") / "opt" / "xz"
-        if homebrew_xz.is_dir():
-            prefixes.append(homebrew_xz)
-    includes, libraries = [], []
-    for prefix in prefixes:
-        if (prefix / "include").is_dir():
-            includes.append(shlex.quote(f"-I{prefix / 'include'}"))
-        if (prefix / "lib").is_dir():
-            libraries.extend(shlex.quote(flag) for flag in (f"-L{prefix / 'lib'}", f"-Wl,-rpath,{prefix / 'lib'}"))
-    for name, args in (("CPPFLAGS", includes), ("LDFLAGS", libraries)):
-        if args:
-            env[name] = " ".join([env.get(name, ""), *args]).strip()
-    return env
-
-
 def build_stringtie(asset_root, source, libdeflate, build, jobs, output):
     if not isinstance(jobs, int) or jobs < 1:
         raise ValueError("--jobs must be positive")
     builder_dir = asset_root.resolve() / "packaging" / "stringtie_input"
-    builder = next((p for p in (builder_dir / "build.py", builder_dir / "build.pyc") if p.is_file()), None)
-    if builder is None or not (builder_dir / "same_start_index.h").is_file():
-        raise ValueError(f"Missing Flora StringTie build assets in {builder_dir}")
+    builder = builder_dir / ("build" + Path(__file__).suffix)
     header = builder_dir / "same_start_index.h"
-    if builder.resolve() != builder or header.is_symlink() or builder_dir.parent != Path(__file__).resolve().parent:
+    if (builder_dir.parent != Path(__file__).resolve().parent or builder_dir.is_symlink()
+            or header.is_symlink() or not header.is_file() or not builder.is_file() or builder.is_symlink()):
         raise ValueError("Expected a bundled StringTie builder")
-    # Run only our bundled script with the current interpreter in isolated
-    # mode. Values are separate arguments, never interpolated into a shell.
-    result = subprocess.run(
-        [sys.executable, "-I", str(builder), "--build-root", str(build.resolve()),
-         "--archive", str(source.resolve(strict=True)), "--libdeflate-archive",
-         str(libdeflate.resolve(strict=True)), "--jobs", str(jobs)],
-        env=build_environment(), shell=False, check=False,
-    )
-    if result.returncode:
+    module = _bundled_module("flora_stringtie_build", builder)
+    try:
+        module.main(["--build-root", str(build.resolve()), "--archive", str(source.resolve(strict=True)),
+                     "--libdeflate-archive", str(libdeflate.resolve(strict=True)), "--jobs", str(jobs)],
+                    installed=True)
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
         for path in sorted(build.glob("*.log")):
             print(f"{path.name} tail:", file=sys.stderr)
             print("\n".join(path.read_text(errors="replace").splitlines()[-12:]), file=sys.stderr)
         raise ValueError("StringTie build failed. Install the zlib, bzip2, and xz (liblzma) development libraries "
-                         "or activate the Flora Conda environment and rerun setup-tools.")
+                         f"or activate the Flora Conda environment and rerun setup-tools. {error}") from error
     provenance = json.loads((build / "build-provenance.json").read_text())
     binary = build / STRINGTIE
     if binary.is_symlink() or not binary.is_file():
@@ -224,17 +188,6 @@ def build_stringtie(asset_root, source, libdeflate, build, jobs, output):
         raise ValueError("StringTie build digest mismatch")
     output.chmod(0o755)
     return {key: provenance[key] for key in ("patch", "compiler", "index_sha256", "patched_file_sha256", "flags")}
-
-
-def executable_version(path):
-    if path.name not in (BONEFISH, STRINGTIE) or path.is_symlink() or not path.is_file():
-        raise ValueError("Expected a staged Flora tool")
-    result = subprocess.run([str(path.resolve()), "--version"], env=tool_environment(), shell=False,
-                            capture_output=True, text=True, check=False)
-    output = (result.stdout + result.stderr).strip()
-    if result.returncode:
-        raise ValueError(f"{path.name} could not run (exit {result.returncode}): {output}")
-    return output
 
 
 def exists(path):
@@ -250,19 +203,28 @@ def verify_existing(receipt, bin_dir, installation, names):
     for name in names:
         tool = bin_dir / name
         recorded = installed.get("binaries", {}).get(name, {})
-        if (tool.is_symlink() or not tool.is_file() or not os.access(tool, os.X_OK)
-                or sha256(tool) != recorded.get("sha256")):
+        try:
+            valid = sha256(toolchain.checked_executable(tool)) == recorded.get("sha256")
+        except (OSError, ValueError):
+            valid = False
+        if not valid:
             raise ValueError(f"Installed executable integrity check failed: {tool}. Use a new --tools-dir.")
 
 
+def check_install_directory(path):
+    if path.is_symlink() or not toolchain.is_tool_directory(path.absolute()):
+        raise ValueError(f"Unsafe installation directory: {path}")
+
+
 def publish(stage, bin_dir, receipt, names):
+    check_install_directory(receipt.parent)
     bin_dir.mkdir(exist_ok=True)
     paths = [(stage / name, bin_dir / name) for name in names] + [(stage / RECEIPT, receipt)]
     published = []
     try:
         for source, destination in paths:
             # Linking fails atomically if the user created a destination during the build.
-            link_new_file(source, destination)
+            link_new_file(source, destination, installing=True)
             published.append((source, destination))
     except BaseException:
         for source, destination in reversed(published):
@@ -285,6 +247,7 @@ def install(tools, archive_dir=None, jobs=2, asset_root=ASSET_ROOT, target=None)
                     "libdeflate_source_sha256": spec["libdeflate"]["sha256"], "stringtie_patch": spec["patch"],
                     "stringtie_index_sha256": spec["index_sha256"]}
     tools.mkdir(parents=True, exist_ok=True)
+    check_install_directory(tools)
     lock = tools / ".setup-tools.lock"
     try:
         lock.mkdir()
@@ -293,8 +256,8 @@ def install(tools, archive_dir=None, jobs=2, asset_root=ASSET_ROOT, target=None)
 
     bin_dir, receipt = tools / "bin", tools / RECEIPT
     try:
-        if bin_dir.is_symlink() or (bin_dir.exists() and not bin_dir.is_dir()):
-            raise ValueError(f"Expected a regular installation bin directory: {bin_dir}")
+        if exists(bin_dir):
+            check_install_directory(bin_dir)
         if exists(receipt):
             verify_existing(receipt, bin_dir, installation, names)
             return False
@@ -317,7 +280,7 @@ def install(tools, archive_dir=None, jobs=2, asset_root=ASSET_ROOT, target=None)
                 raise ValueError("Built StringTie is missing the pinned same-start patch")
             versions = dict(zip(names, (config["bonefish"]["version"], spec["version"])))
             for name, version in versions.items():
-                if executable_version(stage / name) != version:
+                if toolchain.executable_version(stage / name) != version:
                     raise ValueError(f"Unexpected executable version for {name}; expected {version}")
             data = {"installation": installation, "stringtie_build": build,
                     "binaries": {name: {"version": versions[name], "sha256": sha256(stage / name)} for name in names}}
