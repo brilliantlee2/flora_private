@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -38,7 +39,7 @@ def _relative_path(value: str) -> PurePosixPath:
     if not isinstance(value, str) or not value:
         raise ComparisonError("artifact path must be a non-empty string")
     path = PurePosixPath(value)
-    if path.is_absolute() or ".." in path.parts or "." in path.parts:
+    if not path.parts or path.is_absolute() or ".." in path.parts or "\0" in value:
         raise ComparisonError(f"path traversal is forbidden: {value!r}")
     return path
 
@@ -51,34 +52,45 @@ def _inside(root: Path, target: Path) -> bool:
         return False
 
 
+def _comparison_root(root: Path) -> Path:
+    root = Path(root).resolve()
+    if not root.is_dir() or root == root.parent:
+        raise ComparisonError(f"invalid comparison directory: {root}")
+    return root
+
+
 def _validate_path(root: Path, relative: PurePosixPath) -> Path:
-    root = root.resolve()
     path = root.joinpath(*relative.parts)
+    # Check the parent independently. A link outside the tree can point back
+    # inside and would otherwise pass a check on the final target alone.
+    if not _inside(root, path.parent.resolve()):
+        raise ComparisonError(f"path escapes comparison root: {relative}")
     if path.is_symlink():
-        resolved = path.resolve(strict=False)
-        if not _inside(root, resolved):
+        if not _inside(root, path.resolve()):
             raise ComparisonError(f"symlink escapes comparison root: {relative}")
-    else:
-        parent = path.parent.resolve(strict=False)
-        if not _inside(root, parent):
-            raise ComparisonError(f"path escapes comparison root: {relative}")
+    elif path.exists() and not path.is_file():
+        raise ComparisonError(f"artifact must be a regular file: {relative}")
     return path
 
 
 def sha256_path(path: Path) -> str:
     if path.is_symlink():
-        payload = os.readlink(path).encode("utf-8")
+        # Hash the exact link text (including './'), never the target. Anchor
+        # the read to the containing directory without following a replacement link.
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            payload = os.readlink(path.name, dir_fd=directory).encode("utf-8")
+        finally:
+            os.close(directory)
     else:
         payload = path.read_bytes()
     return hashlib.sha256(payload).hexdigest()
 
 
 def _listed_paths(root: Path) -> set[str]:
-    if not root.is_dir():
-        raise ComparisonError(f"comparison root is not a directory: {root}")
     paths = set()
     for path in root.rglob("*"):
-        if path.is_file() or path.is_symlink():
+        if path.is_symlink() or not path.is_dir():
             relative = path.relative_to(root).as_posix()
             _validate_path(root, _relative_path(relative))
             paths.add(relative)
@@ -171,21 +183,28 @@ def _canonical_text(path: Path, roots: tuple[Path, Path], approved: list[str]) -
 
 
 def _samtools(metadata: dict) -> str:
+    # A manifest is data. Only the caller can choose a custom executable.
     configured = metadata.get("samtools")
-    if configured:
-        path = Path(configured)
-        if not path.is_absolute() and "/" in configured:
-            path = REPOSITORY_ROOT / path
-        elif not path.is_absolute():
-            return configured
-        if path.is_file():
-            return str(path)
-
+    if configured == ".conda-env/bin/samtools":
+        pinned = REPOSITORY_ROOT / ".conda-env/bin/samtools"
+        if pinned.is_file():
+            return str(pinned)
+    elif configured == "samtools":
+        return "samtools"
+    elif configured not in (None, ""):
+        raise ComparisonError("unapproved samtools in manifest")
     return os.environ.get("FLORA_SAMTOOLS") or "samtools"
 
 
 def _bam_records(path: Path, metadata: dict) -> list[str]:
-    samtools = _samtools(metadata)
+    # HTSlib interprets this separator as a second, independent index path.
+    if "##idx##" in str(path):
+        raise ComparisonError("embedded BAM index paths are forbidden")
+    executable = shutil.which(_samtools(metadata))
+    if not executable:
+        raise ComparisonError("samtools executable not found")
+    samtools = str(Path(executable).absolute())
+    path = path.absolute()
     checks = ([samtools, "quickcheck", "-v", str(path)],)
     if metadata.get("require_index", True):
         checks += ([samtools, "idxstats", str(path)],)
@@ -257,8 +276,8 @@ def _compare_artifact(expected: Path, actual: Path, artifact: dict, roots: tuple
 
 
 def compare_tree(expected_root: Path, actual_root: Path, manifest: dict, scenario: str | None = None):
-    expected_root = Path(expected_root)
-    actual_root = Path(actual_root)
+    expected_root = _comparison_root(expected_root)
+    actual_root = _comparison_root(actual_root)
     artifacts = [
         artifact
         for artifact in manifest.get("artifacts", [])

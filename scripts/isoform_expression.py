@@ -7,6 +7,11 @@ import pandas as pd
 import pysam
 from tqdm import tqdm
 
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
+
 logger = logging.getLogger(__name__)
 
 
@@ -45,7 +50,7 @@ def init_logger(args):
 def load_transcript_assignments(path, chunk_size=1000000):
     read_to_tx = {}
     reader = pd.read_csv(
-        path,
+        flora_io.input_path(path),
         sep="\t",
         header=None,
         names=["read_id", "status", "score", "gene", "transcript_id"],
@@ -61,7 +66,7 @@ def load_transcript_assignments(path, chunk_size=1000000):
 
 
 def get_bam_info(bam_path):
-    bam = pysam.AlignmentFile(bam_path, "rb")
+    bam = pysam.AlignmentFile(str(flora_io.input_path(bam_path)), "rb")
     stats = bam.get_index_statistics()
     n_reads = int(sum([contig.mapped for contig in stats]))
     bam.close()
@@ -69,7 +74,7 @@ def get_bam_info(bam_path):
 
 
 def build_isoform_sets(bam_path, read_to_tx, n_reads):
-    bam = pysam.AlignmentFile(bam_path, "rb")
+    bam = pysam.AlignmentFile(str(flora_io.input_path(bam_path)), "rb")
     txs = set()
     cells = set()
     umi_sets = collections.defaultdict(set)
@@ -101,7 +106,7 @@ def write_matrix(output_path, txs, cells, umi_sets):
     for (tx, cell), umis in tqdm(umi_sets.items()):
         tx_cell_counts[tx][cell] = len(umis)
 
-    with open(output_path, "w", newline="") as handle:
+    with flora_io.output_path(output_path).open("w", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t")
         writer.writerow(["transcript_id", *cols])
         for tx in tqdm(rows):

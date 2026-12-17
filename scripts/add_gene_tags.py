@@ -1,14 +1,14 @@
 import argparse
-import gzip
 import logging
-import os
-import pathlib
-import subprocess
-import sys
 
 import numpy as np
 import pysam
 from tqdm import tqdm
+
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
 
 logger = logging.getLogger(__name__)
 
@@ -87,18 +87,20 @@ def process_bam_entries(args):
     :param args: object containing all supplied arguments
     :type args: class argparse.Namespace
     """
-    n_reads, chroms = get_bam_info(args.bam)
+    bam_path = str(flora_io.input_path(args.bam))
+    assignments = flora_io.input_path(args.gene_assigns)
+    n_reads, chroms = get_bam_info(bam_path)
 
-    bam = pysam.AlignmentFile(args.bam, "rb")
-    bam_out = pysam.AlignmentFile(args.output, "wb", template=bam)
+    bam = pysam.AlignmentFile(bam_path, "rb")
+    bam_out = pysam.AlignmentFile(str(flora_io.output_path(args.output)), "wb", template=bam)
 
     # If input BAM file is empty or there are no gene assignments,
     # write an empty output BAM file
-    if (n_reads == 0) or (os.path.getsize(args.gene_assigns) == 0):
+    if (n_reads == 0) or (assignments.stat().st_size == 0):
         pass
     else:
         logger.info(f"Adding gene tags (GN) to {args.bam}")
-        with open(args.gene_assigns, "r") as f:
+        with assignments.open("r") as f:
             for align in tqdm(bam.fetch(), total=n_reads):
                 line = f.readline().strip()
                 gene_assigns_id = line.split("\t")[0]

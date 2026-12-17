@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import os
@@ -87,7 +88,7 @@ class WorkflowOracleFixtureTests(unittest.TestCase):
         ]
         self.assertLess(sum(path.stat().st_size for path in files), 20_000_000)
         self.assertTrue(all(path.stat().st_size < 5_000_000 for path in files))
-        needles = ("/Users/", "/private/", "/tmp/")
+        private_paths = re.compile(r"/(?:Users|private|tmp)/")
         text_suffixes = {
             ".bed",
             ".csv",
@@ -112,8 +113,7 @@ class WorkflowOracleFixtureTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
             else:
                 continue
-            for needle in needles:
-                self.assertNotIn(needle, text, str(path))
+            self.assertNotRegex(text, private_paths, str(path))
         for path in WORKFLOW_FIXTURES.rglob("*"):
             if path.is_symlink():
                 target = os.readlink(path)
@@ -304,7 +304,7 @@ class WorkflowOracleFixtureTests(unittest.TestCase):
                 expected = WORKFLOW_FIXTURES / workflow / "oracles" / scenario
                 with self.subTest(workflow=workflow, scenario=scenario):
                     with tempfile.TemporaryDirectory() as temp:
-                        actual = Path(temp) / "actual"
+                        actual = Path(temp).resolve() / "actual"
                         actual.mkdir()
                         artifacts = [
                             artifact
@@ -314,10 +314,11 @@ class WorkflowOracleFixtureTests(unittest.TestCase):
                             != "intentionally_absent"
                         ]
                         for artifact in artifacts:
-                            source = expected / artifact.get(
-                                "oracle_path", artifact["path"]
-                            )
-                            destination = actual / artifact["path"]
+                            relative = comparator._relative_path(artifact["path"])
+                            oracle = comparator._relative_path(artifact.get("oracle_path", artifact["path"]))
+                            source = comparator._validate_path(expected, oracle)
+                            destination = comparator._validate_path(actual, relative)
+                            self.assertFalse(destination.is_symlink() or destination.exists())
                             destination.parent.mkdir(parents=True, exist_ok=True)
                             if source.is_symlink():
                                 destination.symlink_to(os.readlink(source))
@@ -428,6 +429,33 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
                 os.environ.pop("FLORA_SAMTOOLS", None)
             else:
                 os.environ["FLORA_SAMTOOLS"] = previous
+
+    def test_manifest_cannot_select_arbitrary_programs(self):
+        for program in ("other-tool", "/untrusted/samtools", "../bin/samtools", ["samtools"]):
+            with self.subTest(program=program), self.assertRaisesRegex(
+                self.comparator.ComparisonError, "unapproved samtools"
+            ):
+                self.comparator._samtools({"samtools": program})
+
+    def test_rejects_embedded_bam_index(self):
+        with self.assertRaisesRegex(self.comparator.ComparisonError, "embedded BAM index"):
+            self.comparator._bam_records(Path("data.bam##idx##external.bam"), {})
+
+    def test_link_hash_preserves_raw_target_and_rejects_external_parent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            tree = root / "tree"
+            tree.mkdir()
+            (tree / "file").write_text("data")
+            link = tree / "link"
+            link.symlink_to("./file")
+            self.assertEqual(
+                self.comparator.sha256_path(link), hashlib.sha256(b"./file").hexdigest()
+            )
+            (tree / "external").symlink_to(root)
+            (root / "back").symlink_to(tree / "file")
+            with self.assertRaisesRegex(self.comparator.ComparisonError, "escapes"):
+                self.comparator._validate_path(tree, Path("external/back"))
 
     def test_rejects_traversal_and_escaping_symlink(self):
         with tempfile.TemporaryDirectory() as temp:

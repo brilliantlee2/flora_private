@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 
+from scripts import flora_io
 from utils import err_msg
 
 
@@ -11,9 +12,9 @@ def check_files_exist(file_list):
         file_list = [file_list]
     exit_code = 0
     for fn in file_list:
-        if not os.path.exists(fn):
+        if not flora_io.local_path(fn).exists():
             exit_code = 1
-            err_msg(f"Error: can not find {fn}", printit=True)
+            err_msg("Error: input path does not exist.", printit=True)
     if exit_code == 1:
         sys.exit(1)
     return True
@@ -38,18 +39,23 @@ def get_files_from_dir(fastq_dir):
             recursive=True,
         )
         if not fastq_fns:
-            err_msg(f"No FASTQ files found in directory: {fastq_dir}", printit=True)
+            err_msg("No FASTQ files found in input directory.", printit=True)
             sys.exit(1)
     elif os.path.isfile(fastq_dir):
         fastq_fns = [fastq_dir]
     else:
-        err_msg(f"File type of input {fastq_dir} is not supported.", printit=True)
+        err_msg("Unsupported FASTQ input type.", printit=True)
         sys.exit(1)
     return list(map(str, fastq_fns))
 
 
 def _to_outdir(out_dir, path):
-    return path if os.path.isabs(path) else os.path.join(out_dir, os.path.basename(path))
+    # Keep legacy absolute overrides and basename-only relative outputs.
+    flora_io.local_path(path)
+    if not os.path.isabs(path):
+        path = os.path.join(out_dir, flora_io.filename(os.path.basename(path)))
+    flora_io.output_path(path)
+    return path
 
 
 def build_parser():
@@ -151,7 +157,9 @@ def build_parser():
 def set_parser(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    check_files_exist([args.full_bc_whitelist_3p, args.full_bc_whitelist_5p])
+    for whitelist in (args.full_bc_whitelist_3p, args.full_bc_whitelist_5p):
+        if not flora_io.local_path(whitelist).is_file():
+            parser.error("Expected regular 3p and 5p whitelist files")
 
     if args.light_output:
         args.skip_matched_fastq = True
@@ -162,8 +170,8 @@ def set_parser(argv=None):
         args.skip_unmatched_fastq = False
         args.skip_cell_fastq = False
 
-    os.makedirs(args.out_dir, exist_ok=True)
-    for attr in [
+    flora_io.local_path(args.out_dir).mkdir(parents=True, exist_ok=True)
+    output_names = (
         "putative_bc_out",
         "putative_bc_3p_out",
         "putative_bc_5p_out",
@@ -189,16 +197,13 @@ def set_parser(argv=None):
         "dropped_pairs_out",
         "core_cells_debug_out",
         "read_assigned_debug_out",
-    ]:
-        setattr(args, attr, _to_outdir(args.out_dir, getattr(args, attr)))
-
-    print(f"[Flora] Collected {len(args.fastq_fns)} FASTQ files.")
-    print(f"[Flora] Output directory: {args.out_dir}")
+    )
+    options = vars(args)
+    for name in output_names:
+        options[name] = _to_outdir(args.out_dir, options[name])
     return args
 
 
 if __name__ == "__main__":
-    parsed_args = set_parser()
-    print("\n=== Parsed arguments ===")
-    for key, value in vars(parsed_args).items():
-        print(f"{key:24}: {value}")
+    set_parser()
+    print("[Flora] Input and output arguments validated.")

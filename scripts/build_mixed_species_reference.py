@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 import argparse
-import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
+
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
 
 
 def parse_args():
@@ -19,13 +23,13 @@ def parse_args():
     parser.add_argument("--out-dir", required=True, help="Output directory for the merged reference")
     parser.add_argument("--human-prefix", default="hs", help="Prefix for human contigs/IDs/names [hs]")
     parser.add_argument("--mouse-prefix", default="mm", help="Prefix for mouse contigs/IDs/names [mm]")
-    parser.add_argument("--human-label", default="human", help="Label used in auxiliary filenames [human]")
-    parser.add_argument("--mouse-label", default="mouse", help="Label used in auxiliary filenames [mouse]")
+    parser.add_argument("--human-label", type=flora_io.filename, default="human", help="Label used in auxiliary filenames [human]")
+    parser.add_argument("--mouse-label", type=flora_io.filename, default="mouse", help="Label used in auxiliary filenames [mouse]")
     return parser.parse_args()
 
 
 def require_file(path: Path, label: str):
-    if not path.is_file():
+    if not flora_io.local_path(path).is_file():
         raise FileNotFoundError(f"Missing {label}: {path}")
 
 
@@ -59,7 +63,7 @@ def prefix_bed_name(name: str, prefix: str) -> str:
 
 
 def process_fasta(src: Path, dst: Path, prefix: str):
-    with src.open("r") as fin, dst.open("w") as fout:
+    with src.open("r") as fin, flora_io.output_path(dst).open("w") as fout:
         for line in fin:
             if line.startswith(">"):
                 header = line[1:].rstrip("\n")
@@ -77,7 +81,7 @@ def process_fasta(src: Path, dst: Path, prefix: str):
 
 
 def process_chrom_sizes(src: Path, dst: Path, prefix: str):
-    with src.open("r") as fin, dst.open("w") as fout:
+    with src.open("r") as fin, flora_io.output_path(dst).open("w") as fout:
         for line in fin:
             if not line.strip():
                 continue
@@ -89,7 +93,7 @@ def process_chrom_sizes(src: Path, dst: Path, prefix: str):
 
 
 def process_gtf(src: Path, dst: Path, prefix: str):
-    with src.open("r") as fin, dst.open("w") as fout:
+    with src.open("r") as fin, flora_io.output_path(dst).open("w") as fout:
         for line in fin:
             if line.startswith("#"):
                 fout.write(line)
@@ -103,7 +107,7 @@ def process_gtf(src: Path, dst: Path, prefix: str):
 
 
 def process_bed(src: Path, dst: Path, prefix: str):
-    with src.open("r") as fin, dst.open("w") as fout:
+    with src.open("r") as fin, flora_io.output_path(dst).open("w") as fout:
         for line in fin:
             if not line.strip():
                 continue
@@ -116,22 +120,25 @@ def process_bed(src: Path, dst: Path, prefix: str):
 
 
 def concatenate_text(inputs, output):
-    with output.open("w") as fout:
+    with flora_io.output_path(output).open("w") as fout:
         for path in inputs:
             with path.open("r") as fin:
                 shutil.copyfileobj(fin, fout)
 
 
 def run_samtools_faidx(genome_fa: Path):
-    if shutil.which("samtools") is None:
+    samtools = shutil.which("samtools")
+    if samtools is None:
         print(f"[WARN] samtools not found; skipped faidx for {genome_fa}")
         return
-    subprocess.run(["samtools", "faidx", str(genome_fa)], check=True)
+    genome_fa = flora_io.input_path(genome_fa)
+    flora_io.output_path(str(genome_fa) + ".fai")
+    subprocess.run([samtools, "faidx", str(genome_fa)], check=True, shell=False)
 
 
 def write_manifest(out_dir: Path, human_ref_dir: Path, mouse_ref_dir: Path, human_prefix: str, mouse_prefix: str):
     manifest = out_dir / "manifest.tsv"
-    with manifest.open("w") as fout:
+    with flora_io.output_path(manifest).open("w") as fout:
         fout.write("key\tvalue\n")
         fout.write(f"human_ref_dir\t{human_ref_dir}\n")
         fout.write(f"mouse_ref_dir\t{mouse_ref_dir}\n")
@@ -147,9 +154,9 @@ def write_manifest(out_dir: Path, human_ref_dir: Path, mouse_ref_dir: Path, huma
 def main():
     args = parse_args()
 
-    human_ref_dir = Path(args.human_ref_dir).resolve()
-    mouse_ref_dir = Path(args.mouse_ref_dir).resolve()
-    out_dir = Path(args.out_dir).resolve()
+    human_ref_dir = flora_io.local_path(args.human_ref_dir).resolve()
+    mouse_ref_dir = flora_io.local_path(args.mouse_ref_dir).resolve()
+    out_dir = flora_io.local_path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     expected = {
@@ -163,8 +170,7 @@ def main():
         for filename, desc in expected.items():
             require_file(ref_dir / filename, f"{label} {desc}")
 
-    prefixed_dir = out_dir / "prefixed_inputs"
-    prefixed_dir.mkdir(exist_ok=True)
+    prefixed_dir = flora_io.output_subdirectory(out_dir, "prefixed_inputs")
 
     human_files = {
         "fasta": prefixed_dir / f"{args.human_label}.genome.fa",

@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import sys
 from pathlib import Path
 import tarfile
 import tempfile
@@ -12,9 +13,18 @@ from urllib.error import URLError
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("setup_tools", ROOT / "packaging/setup_tools.py")
-SETUP = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(SETUP)
+
+
+def load_script(relative):
+    spec = importlib.util.spec_from_file_location(Path(relative).stem, ROOT / "packaging" / relative)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return script
+
+
+SETUP = load_script("setup_tools.py")
+BUILD = load_script("stringtie_input/build.py")
+COMPILE = load_script("compile_python_assets.py")
 
 
 def executable(version):
@@ -99,7 +109,7 @@ class SetupToolsTests(unittest.TestCase):
         data = b"pinned archive"
         spec = {
             "archive": "test.tar.gz",
-            "url": "https://example.invalid/test.tar.gz",
+            "url": BUILD.STRINGTIE["url"],
             "sha256": hashlib.sha256(data).hexdigest(),
         }
         with tempfile.TemporaryDirectory() as temp:
@@ -108,6 +118,80 @@ class SetupToolsTests(unittest.TestCase):
                 path = SETUP.obtain_archive(spec, None, Path(temp))
                 self.assertEqual(path.read_bytes(), data)
                 self.assertEqual(opener.return_value.open.call_count, 2)
+
+    def test_failed_connection_does_not_delete_a_preexisting_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "cache"
+            path.write_bytes(b"keep")
+            with patch.object(SETUP, "build_opener") as opener, patch.object(SETUP.time, "sleep"):
+                opener.return_value.open.side_effect = URLError("offline")
+                with self.assertRaisesRegex(ValueError, "Could not download"):
+                    SETUP.download_archive(BUILD.STRINGTIE["url"], path)
+            self.assertEqual(path.read_bytes(), b"keep")
+
+    def test_refuses_untrusted_hosts_and_archive_paths_before_download(self):
+        spec = BUILD.STRINGTIE
+        with patch.object(SETUP, "build_opener") as opener:
+            for name in ("../file", "/file", "sub/file", "..", ""):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    SETUP.obtain_archive(dict(spec, archive=name), None, Path.cwd())
+            for url in (spec["url"].replace("https:", "http:"),
+                        spec["url"].replace("github.com", "github.com.invalid"),
+                        spec["url"].replace("github.com", "github.com@localhost")):
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    SETUP.download_archive(url, Path("archive"))
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    SETUP.HTTPSRedirectHandler().redirect_request(None, None, 302, "", {}, url)
+            opener.assert_not_called()
+
+    def test_download_does_not_follow_a_dangling_destination_or_clobber_existing_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp) / "archive"
+            external = Path(temp) / "outside"
+            cache.symlink_to(external)
+            with self.assertRaises(ValueError):
+                BUILD.obtain(cache, BUILD.STRINGTIE, True)
+            self.assertFalse(external.exists())
+            cache.unlink()
+            data = b"archive"
+
+            def race(url, partial):
+                partial.write_bytes(data)
+                cache.write_bytes(b"external")
+
+            spec = dict(BUILD.STRINGTIE, sha256=hashlib.sha256(data).hexdigest())
+            with patch.dict(sys.modules, setup_tools=SETUP), patch.object(SETUP, "download_archive", race):
+                with self.assertRaises(FileExistsError):
+                    BUILD.obtain(cache, spec, True)
+            self.assertEqual(cache.read_bytes(), b"external")
+            self.assertEqual(list(Path(temp).iterdir()), [cache])
+
+    def test_make_assignments_reject_shell_syntax_and_unexpected_tools(self):
+        for compiler in ("", "sh", "python3", "cc; other", "cc $(other)", "cc\nother", "g++ -fplugin=foreign"):
+            with self.subTest(compiler=compiler), self.assertRaises(ValueError):
+                BUILD.compiler_argv(compiler)
+        for value in ("-g $(shell other)", "-Ipath && other", "-Wl,-plugin,foreign", "@args"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                BUILD.build_flags({"CPPFLAGS": value})
+        with patch.object(BUILD.shutil, "which", side_effect=lambda name: "/bin/" + name):
+            self.assertEqual(BUILD.compiler_argv("ccache x86_64-conda-linux-gnu-c++ -O3"),
+                             ["/bin/ccache", "/bin/x86_64-conda-linux-gnu-c++", "-O3"])
+        self.assertEqual(BUILD.flag_argv("'-I/path with space' -Wl,-rpath,/lib"),
+                         ["-I/path with space", "-Wl,-rpath,/lib"])
+
+    @unittest.skipUnless(sys.version_info[:2] == (3, 11), "release bytecode uses CPython 3.11")
+    def test_bytecode_matches_checked_hash_compile_with_public_filename(self):
+        import py_compile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "example.py"
+            source.write_text("def nested():\n    return [i for i in range(5)]\n")
+            with patch.object(sys, "argv", ["compile", "--output-dir", str(root / "out"), str(source)]):
+                self.assertEqual(COMPILE.main(), 0)
+            reference = root / "reference.pyc"
+            py_compile.compile(str(source), cfile=str(reference), dfile="flora/scripts/example.py",
+                               doraise=True, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+            self.assertEqual((root / "out/example.pyc").read_bytes(), reference.read_bytes())
 
     def test_bad_archive_does_not_publish_outputs(self):
         with tempfile.TemporaryDirectory() as temp:

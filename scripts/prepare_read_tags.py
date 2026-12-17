@@ -1,6 +1,11 @@
 import argparse
 import pandas as pd
 
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
+
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -16,7 +21,8 @@ def parse_args():
 
 
 def read_table(path):
-    if path.endswith((".csv", ".csv.gz")):
+    path = flora_io.input_path(path)
+    if path.name.endswith((".csv", ".csv.gz")):
         return pd.read_csv(path)
     return pd.read_csv(path, sep="\t")
 
@@ -87,7 +93,7 @@ def main():
     # 如果同一个 read_id 有重复记录，保留第一条
     out = out.drop_duplicates(subset=["read_id"], keep="first")
 
-    out.to_csv(args.output, sep="\t", index=False)
+    out.to_csv(flora_io.output_path(args.output), sep="\t", index=False)
 
 
 if __name__ == "__main__":

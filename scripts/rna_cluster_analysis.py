@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import os
 import re
 import tempfile
 from dataclasses import dataclass
@@ -14,6 +13,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy import sparse
+
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
 
 
 UINT32_MAX = int(np.iinfo(np.uint32).max)
@@ -98,7 +102,7 @@ def load_expression_matrix(
     path: str | Path, chunk_size: int = 256
 ) -> LoadedExpression:
     """Load a genes-by-cells TSV as a cells-by-genes sparse matrix."""
-    input_path = Path(path)
+    input_path = flora_io.input_path(path)
     cells = _read_header(input_path)
     genes: list[str] = []
     blocks: list[sparse.csr_matrix] = []
@@ -285,9 +289,9 @@ def _format_coordinate(value: float) -> str:
 
 
 def write_records_atomic(records: list[ClusterRecord], output_path: str | Path) -> None:
-    destination = Path(output_path)
+    destination = flora_io.output_path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary_name: str | None = None
+    temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -298,7 +302,7 @@ def write_records_atomic(records: list[ClusterRecord], output_path: str | Path) 
             suffix=".tmp",
             delete=False,
         ) as handle:
-            temporary_name = handle.name
+            temporary_path = Path(handle.name)
             writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
             writer.writerow(OUTPUT_COLUMNS)
             for record in records:
@@ -312,14 +316,11 @@ def write_records_atomic(records: list[ClusterRecord], output_path: str | Path) 
                         record.status,
                     ]
                 )
-        os.replace(temporary_name, destination)
-    except Exception:
-        if temporary_name is not None:
-            try:
-                os.unlink(temporary_name)
-            except FileNotFoundError:
-                pass
-        raise
+        temporary_path.replace(destination)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def parse_args() -> argparse.Namespace:

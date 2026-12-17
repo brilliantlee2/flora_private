@@ -9,8 +9,6 @@ import itertools
 import logging
 import multiprocessing
 import os
-import pathlib
-import subprocess
 import tempfile
 
 import numpy as np
@@ -18,6 +16,11 @@ import pandas as pd
 import pysam
 from editdistance import eval as edit_distance
 from tqdm import tqdm
+
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +73,8 @@ def parse_args():
 
     args = parser.parse_args()
 
-    p = pathlib.Path(args.output).resolve()
+    args.bam = str(flora_io.input_path(args.bam))
+    p = flora_io.output_path(args.output)
     tempdir = tempfile.TemporaryDirectory(prefix="tmp.cluster_umis.", dir=str(p.parent))
     args.tempdir_obj = tempdir
     args.tempdir = tempdir.name
@@ -330,20 +334,18 @@ def merge_contig_bams(contig_bams, output_bam, threads=1):
     if len(contig_bams) == 0:
         raise ValueError("No contig BAMs were produced")
 
-    output_bam = os.path.abspath(output_bam)
-    merged_tmp_bam = output_bam.replace(".bam", ".merged.tmp.bam")
+    output = flora_io.output_path(output_bam)
+    flora_io.output_path(str(output) + ".bai")
+    with tempfile.TemporaryDirectory(prefix="tmp.merge.", dir=output.parent) as scratch:
+        merged = os.path.join(scratch, "merged.bam")
+        logger.info(f"Merging {len(contig_bams)} contig BAMs into temporary BAM")
+        pysam.merge("-f", merged, *contig_bams)
 
-    logger.info(f"Merging {len(contig_bams)} contig BAMs into temporary BAM")
-    pysam.merge("-f", merged_tmp_bam, *contig_bams)
+        logger.info(f"Sorting merged BAM into {output}")
+        pysam.sort("-@", str(threads), "-o", str(output), merged)
 
-    logger.info(f"Sorting merged BAM into {output_bam}")
-    pysam.sort("-@", str(threads), "-o", output_bam, merged_tmp_bam)
-
-    logger.info(f"Indexing final BAM {output_bam}")
-    subprocess.run(["samtools", "index", "-@", str(threads), output_bam], check=True)
-
-    if os.path.exists(merged_tmp_bam):
-        os.remove(merged_tmp_bam)
+    logger.info(f"Indexing final BAM {output}")
+    pysam.index("-@", str(threads), str(output))
 
 
 def main(args):
@@ -362,7 +364,7 @@ def main(args):
         df = collect_records_for_contig(args.bam, chrom, args)
         umis, genes = compute_corrected_umis_for_contig(df, chrom, args)
 
-        out_bam_path = os.path.join(args.tempdir, f"{chrom}.tagged.bam")
+        out_bam_path = os.path.join(args.tempdir, f"{len(contig_bams)}.tagged.bam")
         write_contig_bam(args.bam, chrom, umis, genes, out_bam_path)
         contig_bams.append(out_bam_path)
 

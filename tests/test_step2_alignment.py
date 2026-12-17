@@ -104,9 +104,8 @@ log() { printf '%s\n' "$*"; }
                     stringtie = "stringtie" if bin_dir == stock else "stringtie-2.2.2-same-start"
                     version_executable(bin_dir / stringtie, "2.2.2")
 
-                env = {**os.environ, "HOME": str(home), "PATH": str(stock), "TEST_PYTHON": sys.executable}
-                for name in ("FLORA_TOOLS_DIR", "XDG_DATA_HOME", "STRINGTIE_INPUT_LOOKUP"):
-                    env.pop(name, None)
+                # Only the test controls Bash's startup environment and tool search path.
+                env = {"HOME": str(home), "PATH": str(stock), "TEST_PYTHON": sys.executable}
                 xdg = {"XDG_DATA_HOME": data_home.name}
                 custom = {**xdg, "FLORA_TOOLS_DIR": "managed override"}
                 cases = (
@@ -118,11 +117,14 @@ log() { printf '%s\n' "$*"; }
                     ({"FLORA_TOOLS_DIR": "missing"}, ("", ""), stock, "indexed"),
                 )
                 output = '\nprintf "tools:%s:%s:%s:%s\\n" "$BONEFISH_BIN" "$STRINGTIE_BIN" "$STRINGTIE_INPUT_LOOKUP" "$PATH"\n'
+                script = work / "preflight.sh"
+                script.write_text("set -eu\n" + settings + preflight + output)
                 for settings_env, requested, selected, mode in cases:
                     with self.subTest(runner=runner, environment=settings_env, requested=requested):
-                        result = subprocess.run(["/bin/bash", "-c", "set -eu\n" + settings + preflight + output,
-                                                 "test", *requested], cwd=work, env={**env, **settings_env},
-                                                capture_output=True, text=True, timeout=5)
+                        result = subprocess.run(
+                            ["/bin/bash", str(script), *requested], cwd=work,
+                            env={**env, **settings_env}, capture_output=True, text=True, timeout=5,
+                        )
                         self.assertEqual(result.returncode, 0, result.stderr)
                         bin_dir = selected
                         if requested[0]:

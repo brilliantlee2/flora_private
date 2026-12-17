@@ -4,6 +4,11 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
 
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
+
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -14,7 +19,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    per_cell_qc = pd.read_csv(args.input, sep="\t")
+    per_cell_qc = pd.read_csv(flora_io.input_path(args.input), sep="\t")
     plot_df = per_cell_qc.melt(
         id_vars="barcode",
         value_vars=["genes", "umis", "mito_percent"],
@@ -48,7 +53,7 @@ def main():
 
     fig.suptitle("RNA Violin Plot", fontsize=18)
     plt.tight_layout()
-    plt.savefig(args.output, dpi=300, bbox_inches="tight")
+    plt.savefig(flora_io.output_path(args.output), dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(args.output)
 

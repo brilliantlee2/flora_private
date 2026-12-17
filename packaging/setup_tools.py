@@ -51,25 +51,35 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def check_archive_url(url, *, redirect=False):
+    url_parts = urlsplit(url)
+    allowed = {"github.com", "codeload.github.com"}
+    if redirect:
+        allowed.update({"release-assets.githubusercontent.com", "objects.githubusercontent.com"})
+    if url_parts.scheme != "https" or url_parts.netloc.lower() not in allowed:
+        raise ValueError("Expected an HTTPS archive on a pinned GitHub host")
+
+
 class HTTPSRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urlsplit(newurl).scheme != "https":
-            raise ValueError(f"Refusing non-HTTPS redirect for {req.full_url}")
+        check_archive_url(newurl, redirect=True)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def download_archive(url, path):
-    if urlsplit(url).scheme != "https":
-        raise ValueError(f"Refusing non-HTTPS archive URL for {path.name}")
+    check_archive_url(url)
     opener = build_opener(HTTPSRedirectHandler())
     print(f"Downloading {path.name}", flush=True)
     for attempt in range(3):
+        created = False
         try:
             with opener.open(url, timeout=60) as source, path.open("xb") as output:
+                created = True
                 shutil.copyfileobj(source, output)
             return
         except (URLError, IncompleteRead, ConnectionError, TimeoutError, ssl.SSLEOFError) as error:
-            path.unlink(missing_ok=True)
+            if created:
+                path.unlink(missing_ok=True)
             if attempt == 2:
                 raise ValueError(
                     f"Could not download {path.name} from {url}: {error}. "
@@ -81,6 +91,8 @@ def download_archive(url, path):
 
 def obtain_archive(spec, archive_dir, work):
     name = spec["archive"]
+    if not name or Path(name).name != name or name in (".", ".."):
+        raise ValueError("Expected an archive filename without directory components")
     path = work / name
     if archive_dir is None:
         download_archive(spec["url"], path)
@@ -88,7 +100,8 @@ def obtain_archive(spec, archive_dir, work):
         cached = archive_dir / name
         if not cached.is_file():
             raise ValueError(f"Missing offline archive: {cached}")
-        shutil.copyfile(cached, path)
+        with cached.open("rb") as source, path.open("xb") as dest:
+            shutil.copyfileobj(source, dest)
     if sha256(path) != spec["sha256"]:
         raise ValueError(f"SHA-256 mismatch for {path}; expected {spec['sha256']}")
     return path.resolve()
@@ -126,17 +139,22 @@ def build_environment():
 
 
 def build_stringtie(asset_root, source, libdeflate, build, jobs, output):
-    builder_dir = asset_root / "packaging" / "stringtie_input"
+    if not isinstance(jobs, int) or jobs < 1:
+        raise ValueError("--jobs must be positive")
+    builder_dir = asset_root.resolve() / "packaging" / "stringtie_input"
     builder = next((p for p in (builder_dir / "build.py", builder_dir / "build.pyc") if p.is_file()), None)
     if builder is None or not (builder_dir / "same_start_index.h").is_file():
         raise ValueError(f"Missing Flora StringTie build assets in {builder_dir}")
-    env = build_environment()
-    for tool in ("make", env.get("CC") or "cc", env.get("CXX") or "c++"):
-        if shutil.which(shlex.split(tool)[0]) is None:
-            raise ValueError(f"Missing build tool: {tool}. Install make and a C/C++ compiler, then rerun setup-tools.")
-    command = [sys.executable, str(builder), "--build-root", str(build),
-               "--archive", str(source), "--libdeflate-archive", str(libdeflate), "--jobs", str(jobs)]
-    result = subprocess.run(command, env=env, check=False)
+    if builder.resolve() != builder or builder_dir.parent != Path(__file__).resolve().parent:
+        raise ValueError("Expected a bundled StringTie builder")
+    # Run only our bundled script with the current interpreter in isolated
+    # mode. Values are separate arguments, never interpolated into a shell.
+    result = subprocess.run(
+        [sys.executable, "-I", str(builder), "--build-root", str(build.resolve()),
+         "--archive", str(source.resolve(strict=True)), "--libdeflate-archive",
+         str(libdeflate.resolve(strict=True)), "--jobs", str(jobs)],
+        env=build_environment(), shell=False, check=False,
+    )
     if result.returncode:
         for path in sorted(build.glob("*.log")):
             print(f"{path.name} tail:", file=sys.stderr)
@@ -149,7 +167,10 @@ def build_stringtie(asset_root, source, libdeflate, build, jobs, output):
 
 
 def executable_version(path):
-    result = subprocess.run([str(path), "--version"], capture_output=True, text=True, check=False)
+    if path.name not in (BONEFISH, STRINGTIE) or path.is_symlink() or not path.is_file():
+        raise ValueError("Expected a staged Flora tool")
+    result = subprocess.run([str(path.resolve()), "--version"], shell=False,
+                            capture_output=True, text=True, check=False)
     output = (result.stdout + result.stderr).strip()
     if result.returncode:
         raise ValueError(f"{path.name} could not run (exit {result.returncode}): {output}")
@@ -218,8 +239,11 @@ def install(tools, archive_dir=None, jobs=2, asset_root=ASSET_ROOT, target=None)
         for name in names:
             if exists(bin_dir / name):
                 raise ValueError(f"{bin_dir / name} already exists outside setup-tools management. Use a new --tools-dir.")
-        # The StringTie makefiles require a whitespace-free build path.
-        with tempfile.TemporaryDirectory(prefix="flora-build-tools-", dir="/tmp") as scratch, \
+        # StringTie's upstream makefiles do not quote the build directory.
+        scratch_parent = Path(tempfile.gettempdir()).resolve()
+        if any(c.isspace() for c in str(scratch_parent)):
+            scratch_parent = Path.home()
+        with tempfile.TemporaryDirectory(prefix="flora-build-tools-", dir=scratch_parent) as scratch, \
                 tempfile.TemporaryDirectory(prefix=".stage-", dir=tools) as staged:
             work, stage = Path(scratch), Path(staged)
             archives = [obtain_archive(archive, archive_dir, work)

@@ -28,6 +28,11 @@ import sys
 import tempfile
 import time
 
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
+
 
 REFERENCE_VERSION = "wf-single-cell v3.3.0"
 REFERENCE_COMMIT = "d46f92121c79c28a02105cf2444029e91dc4b609"
@@ -696,8 +701,9 @@ def run(args):
                 raise ValueError("ONT feature assignment requires reference transcript/mRNA records with transcript_id and gene_name or gene_id in the GTF")
             with pysam.AlignmentFile(args.bam, "rb") as bam:
                 mapped = {s.contig for s in bam.get_index_statistics() if s.mapped}
-            transcriptome_fa = out / f"{args.sample}.transcriptome.fa.gz"
-            transcriptome_gtf = out / f"{args.sample}.transcriptome.gtf.gz"
+            flora_io.filename(args.sample)
+            transcriptome_fa = flora_io.output_path(out / f"{args.sample}.transcriptome.fa.gz")
+            transcriptome_gtf = flora_io.output_path(out / f"{args.sample}.transcriptome.gtf.gz")
             work = [(n, chrom, gtf) for n, (chrom, gtf) in enumerate(annotations.items()) if chrom in mapped]
             def worker(item):
                 return process_chromosome(item, args, root, genome, worker_threads)
@@ -745,7 +751,7 @@ def main():
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--tagged-bam", type=Path, help="Existing CB/UR-tagged BAM")
     source.add_argument("--read-tags", type=Path, help="Index the read tags TSV in scratch and tag the input BAM inline")
-    p.add_argument("--sample", required=True)
+    p.add_argument("--sample", required=True, type=flora_io.filename)
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--mapq", type=int, default=30)
     p.add_argument("--stringtie-opts", default="-c 2")

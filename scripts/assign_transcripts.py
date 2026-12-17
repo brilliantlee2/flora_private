@@ -1,13 +1,18 @@
 import argparse
 import logging
-import os
 import re
 import subprocess
 import tempfile
+from contextlib import contextmanager
 
 import bioframe as bf
 import numpy as np
 import pandas as pd
+
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
 
 logger = logging.getLogger(__name__)
 
@@ -52,13 +57,15 @@ def init_logger(args):
     logging.root.setLevel(args.verbosity * 10)
 
 
+@contextmanager
 def bam_to_split_bed(bam_path):
-    tmp = tempfile.NamedTemporaryFile(suffix=".split.bed", delete=False)
-    tmp.close()
-    cmd = ["bedtools", "bamtobed", "-split", "-i", bam_path]
-    with open(tmp.name, "w") as out:
-        subprocess.run(cmd, stdout=out, check=True)
-    return tmp.name
+    bam = flora_io.input_path(bam_path)
+    with tempfile.NamedTemporaryFile(suffix=".split.bed") as bed:
+        subprocess.run(
+            ["bedtools", "bamtobed", "-split", "-i", str(bam)],
+            stdout=bed, check=True, shell=False,
+        )
+        yield bed.name
 
 
 def extract_attr(attr, key):
@@ -81,7 +88,7 @@ def load_gtf(gtf_path):
         "attribute",
     ]
     df = pd.read_csv(
-        gtf_path,
+        flora_io.input_path(gtf_path),
         sep="\t",
         comment="#",
         header=None,
@@ -132,7 +139,7 @@ def iter_bed_chunks(bed_path, chunk_size):
     block_offset = 0
 
     reader = pd.read_csv(
-        bed_path,
+        flora_io.input_path(bed_path),
         sep="\t",
         header=None,
         names=cols,
@@ -296,17 +303,17 @@ def main(args):
     init_logger(args)
 
     exons = load_gtf(args.gtf)
-    bed_path = bam_to_split_bed(args.bam)
+    output = flora_io.output_path(args.output)
     n_chunks = 0
     n_rows = 0
 
-    try:
-        open(args.output, "w").close()
+    with bam_to_split_bed(args.bam) as bed_path:
+        output.write_bytes(b"")
         if exons.shape[0] > 0:
             for n_chunks, bed_chunk in enumerate(iter_bed_chunks(bed_path, args.chunk_size), 1):
                 out = assign_transcripts_for_reads(bed_chunk, exons, args.mapq)
                 n_rows += len(out)
-                out.to_csv(args.output, sep="\t", index=False, header=False, mode="a")
+                out.to_csv(output, sep="\t", index=False, header=False, mode="a")
                 logger.info(
                     "Processed transcript-assignment chunk %s: bed_blocks=%s reads=%s",
                     n_chunks,
@@ -314,8 +321,6 @@ def main(args):
                     len(out),
                 )
         logger.info("Finished transcript assignment: chunks=%s reads=%s", n_chunks, n_rows)
-    finally:
-        os.remove(bed_path)
 
 
 if __name__ == "__main__":

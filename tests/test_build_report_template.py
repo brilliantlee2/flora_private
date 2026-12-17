@@ -34,8 +34,9 @@ class ReportTemplateContractTests(unittest.TestCase):
         cls.build_report = load_build_report_module()
 
     def test_parse_args_accepts_barnyard_paths_with_spaces(self):
-        summary_path = "/tmp/report inputs/barnyard summary.tsv"
-        per_cell_path = "/tmp/report inputs/barnyard per cell.tsv"
+        inputs = Path(tempfile.gettempdir()) / "report inputs"
+        summary_path = str(inputs / "barnyard summary.tsv")
+        per_cell_path = str(inputs / "barnyard per cell.tsv")
         argv = [
             "build_report.py",
             "--sample-id",

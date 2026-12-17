@@ -76,14 +76,16 @@ class BuilderTests(unittest.TestCase):
                 mod.apply_accelerator(source)
 
     def test_compiled_index_preserves_reverse_predicate_and_lifecycle(self):
-        cxx = shutil.which(os.environ.get("CXX", "c++"))
-        if not cxx:
+        compiler = os.environ.get("CXX", "c++")
+        if not shutil.which(compiler):
             self.skipTest("C++11 compiler unavailable")
+        cxx = builder().compiler_argv(compiler)
         with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / "index-test"
-            subprocess.run([cxx, "-std=c++11", "-O2", "-Wall", "-Wextra", "-Werror",
+            exe = Path(tmp).resolve() / "index-test"
+            subprocess.run([*cxx, "-std=c++11", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-I", str(PACKAGE), str(PACKAGE / "tests/same_start.cpp"),
                             "-o", str(exe)], check=True)
+            self.assertTrue(exe.is_file() and not exe.is_symlink())
             result = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("candidate regressions passed", result.stdout)
 

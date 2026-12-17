@@ -4,6 +4,11 @@ import re
 
 import pandas as pd
 
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
+
 try:
     import matplotlib.pyplot as plt
 except ImportError:
@@ -58,9 +63,9 @@ def median_known_genes_per_cell(df_sub):
 def main():
     args = parse_args()
     if args.plot_existing_tsv:
-        res = pd.read_csv(args.plot_existing_tsv, sep="\t")
+        res = pd.read_csv(flora_io.input_path(args.plot_existing_tsv), sep="\t")
     else:
-        df = pd.read_csv(args.input, sep="\t")
+        df = pd.read_csv(flora_io.input_path(args.input), sep="\t")
         df = df.copy()
         df["barcode"] = df["barcode"].astype(str)
         df["gene"] = df["gene"].astype(str)
@@ -100,7 +105,7 @@ def main():
                 "saturation",
             ],
         )
-        res.to_csv(args.output_tsv, sep="\t", index=False)
+        res.to_csv(flora_io.output_path(args.output_tsv), sep="\t", index=False)
 
     if plt is None:
         print("Warning: matplotlib is not installed; skipped saturation PNG output.")
@@ -125,7 +130,7 @@ def main():
     axes[2].set_title("Saturation")
 
     plt.tight_layout()
-    plt.savefig(args.output_png, dpi=300)
+    plt.savefig(flora_io.output_path(args.output_png), dpi=300)
     plt.close(fig)
 
     print(res.to_csv(sep="\t", index=False).strip())

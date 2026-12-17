@@ -17,6 +17,7 @@ const PYTHON_SOURCES: &[&str] = &[
     "scripts/build_report.py",
     "scripts/cell_umi_gene_table.py",
     "scripts/cluster_umis_allbam.py",
+    "scripts/flora_io.py",
     "scripts/gene_expression.py",
     "scripts/generate_26bp_whitelists.py",
     "scripts/generate_knee_plots.py",

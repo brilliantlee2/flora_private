@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from xml.etree import ElementTree
+from defusedxml import ElementTree
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +30,7 @@ def workbook_rows(path):
             "xl/worksheets/sheet1.xml",
         }
         assert required <= set(archive.namelist())
-        root = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+        root = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"), forbid_dtd=True)
     rows = []
     for row in root.findall(".//x:sheetData/x:row", namespace):
         values = []

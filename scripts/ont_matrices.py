@@ -4,7 +4,11 @@ import argparse
 import csv
 import gzip
 import json
-from pathlib import Path
+
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
 
 
 def read_counts(path):
@@ -12,7 +16,7 @@ def read_counts(path):
     from scipy import sparse
 
     features, row_idx, col_idx, values = [], [], [], []
-    with open(path) as handle:
+    with flora_io.input_path(path).open() as handle:
         reader = csv.reader(handle, delimiter="\t")
         header = next(reader)
         cells = header[1:]
@@ -61,22 +65,22 @@ def process_matrix(matrix, features, cells, min_features=200, min_cells=3, max_m
 def write_mex(directory, matrix, features, cells, feature_type):
     from scipy.io import mmwrite
 
-    directory.mkdir(parents=True, exist_ok=True)
-    with gzip.open(directory / "matrix.mtx.gz", "wb") as handle:
+    directory = flora_io.output_subdirectory(directory.parent, directory.name)
+    with gzip.open(flora_io.output_path(directory / "matrix.mtx.gz"), "wb") as handle:
         mmwrite(handle, matrix, symmetry="general")
-    with gzip.open(directory / "features.tsv.gz", "wt") as handle:
+    with gzip.open(flora_io.output_path(directory / "features.tsv.gz"), "wt") as handle:
         for feature in features:
             handle.write(f"{feature}\t{feature}\t{feature_type}\n")
-    with gzip.open(directory / "barcodes.tsv.gz", "wt") as handle:
+    with gzip.open(flora_io.output_path(directory / "barcodes.tsv.gz"), "wt") as handle:
         handle.writelines(f"{cell}\n" for cell in cells)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--gene-tsv", required=True, type=Path)
-    parser.add_argument("--transcript-tsv", type=Path)
-    parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--sample", required=True)
+    parser.add_argument("--gene-tsv", required=True, type=flora_io.local_path)
+    parser.add_argument("--transcript-tsv", type=flora_io.local_path)
+    parser.add_argument("--output-dir", required=True, type=flora_io.local_path)
+    parser.add_argument("--sample", required=True, type=flora_io.filename)
     args = parser.parse_args()
     stats = {"reference": "wf-single-cell v3.3.0", "reference_commit": "d46f92121c79c28a02105cf2444029e91dc4b609",
              "reference_withdrawn": True, "normalization": "log10(1 + counts * 10000 / cell_total)",
@@ -92,7 +96,7 @@ def main():
         write_mex(args.output_dir / f"{args.sample}.{feature}_processed_feature_bc_matrix", processed, pfeatures, pcells, kind)
         stats[feature] = {"raw_features": len(features), "raw_cells": len(cells),
                           "processed_features": len(pfeatures), "processed_cells": len(pcells)}
-    (args.output_dir / f"{args.sample}.matrix_processing.json").write_text(json.dumps(stats, indent=2) + "\n")
+    flora_io.output_path(args.output_dir / f"{args.sample}.matrix_processing.json").write_text(json.dumps(stats, indent=2) + "\n")
 
 
 if __name__ == "__main__":

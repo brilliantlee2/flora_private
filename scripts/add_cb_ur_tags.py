@@ -2,6 +2,11 @@ import argparse
 import pysam
 import pandas as pd
 
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
+
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -25,7 +30,7 @@ def parse_args():
 
 
 def load_tag_map(path, args):
-    df = pd.read_csv(path, sep="\t", dtype=str).fillna("")
+    df = pd.read_csv(flora_io.input_path(path), sep="\t", dtype=str).fillna("")
     required = [args.read_id_col, args.cb_col, args.ur_col]
     missing = [c for c in required if c not in df.columns]
     if missing:
@@ -56,8 +61,10 @@ def main():
     args = parse_args()
     tag_map = load_tag_map(args.tags, args)
 
-    bam = pysam.AlignmentFile(args.bam, "rb")
-    out = pysam.AlignmentFile(args.output, "wb", template=bam)
+    bam = pysam.AlignmentFile(str(flora_io.input_path(args.bam)), "rb")
+    output = str(flora_io.output_path(args.output))
+    flora_io.output_path(output + ".bai")
+    out = pysam.AlignmentFile(output, "wb", template=bam)
 
     total = 0
     tagged = 0
@@ -83,7 +90,7 @@ def main():
 
     bam.close()
     out.close()
-    pysam.index(args.output)
+    pysam.index(output)
 
     print(f"total_alignments\t{len(total_read_ids)}")
     print(f"tagged_alignments\t{len(tagged_read_ids)}")

@@ -31,7 +31,7 @@ int main(int argc, char * const argv[]) {
     // If true, there will be no output.
     bool silent = false;
     // Alignment mode.
-    char mode[16] = "NW";
+    const char* mode = "NW";
     // How many best sequences (those with smallest score) do we want.
     // If 0, then we want them all.
     int numBestSeqs = 0;
@@ -43,15 +43,15 @@ int main(int argc, char * const argv[]) {
 
     // If "STD" or "EXT", cigar string will be printed. if "NICE" nice representation
     // of alignment will be printed.
-    char alignmentFormat[16] = "NICE";
+    const char* alignmentFormat = "NICE";
 
     bool invalidOption = false;
-    while ((option = getopt(argc, argv, "m:n:k:f:r:spl")) >= 0) {
+    while ((option = getopt(argc, argv, "m:n:k:f:r:spl")) != -1) {
         switch (option) {
-        case 'm': strcpy(mode, optarg); break;
+        case 'm': mode = optarg; break;
         case 'n': numBestSeqs = atoi(optarg); break;
         case 'k': kArg = atoi(optarg); break;
-        case 'f': strcpy(alignmentFormat, optarg); break;
+        case 'f': alignmentFormat = optarg; break;
         case 's': silent = true; break;
         case 'p': findAlignment = true; break;
         case 'l': findStartLocations = true; break;
@@ -59,7 +59,7 @@ int main(int argc, char * const argv[]) {
         default: invalidOption = true;
         }
     }
-    if (optind + 2 != argc || invalidOption) {
+    if (argc - optind != 2 || invalidOption || numRepeats < 1) {
         fprintf(stderr, "\n");
         fprintf(stderr, "Usage: %s [options...] <queries.fasta> <target.fasta>\n", argv[0]);
         fprintf(stderr, "Options:\n");
@@ -135,6 +135,12 @@ int main(int argc, char * const argv[]) {
     readResult = readFastaSequences(targetFilepath, targetSequences);
     if (readResult) {
         printf("Error: There is no file with name %s\n", targetFilepath);
+        delete querySequences;
+        delete targetSequences;
+        return 1;
+    }
+    if (targetSequences->empty()) {
+        fprintf(stderr, "Error: Target file contains no sequence.\n");
         delete querySequences;
         delete targetSequences;
         return 1;
@@ -357,7 +363,7 @@ void printAlignment(const char* query, const char* target,
         // match / mismatch
         printf("   ");
         for (int j = start; j < start + 50 && j < alignmentLength; j++) {
-            printf(alignment[j] == EDLIB_EDOP_MATCH ? "|" : " ");
+            putchar(alignment[j] == EDLIB_EDOP_MATCH ? '|' : ' ');
         }
         printf("\n");
 

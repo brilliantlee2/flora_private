@@ -10,6 +10,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
+
 
 _RC = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 
@@ -20,13 +25,18 @@ def revcomp(seq):
 
 def read_whitelist(path, reverse_complement=True):
     values = []
-    if path.endswith(".zip"):
+    path = flora_io.input_path(path)
+    if path.suffix == ".zip":
         with zipfile.ZipFile(path) as zf:
             if len(zf.namelist()) != 1:
                 raise ValueError(f"Expected one file inside {path}")
-            with io.TextIOWrapper(zf.open(zf.namelist()[0]), encoding="utf-8") as handle:
+            member = zf.infolist()[0]
+            if (member.is_dir() or member.filename.startswith("/")
+                    or "\\" in member.filename or ".." in member.filename.split("/")):
+                raise ValueError("Expected a relative whitelist file in ZIP")
+            with io.TextIOWrapper(zf.open(member), encoding="utf-8") as handle:
                 values = [line.strip() for line in handle if line.strip()]
-    elif path.endswith(".gz"):
+    elif path.suffix == ".gz":
         with gzip.open(path, "rt", encoding="utf-8") as handle:
             values = [line.strip() for line in handle if line.strip()]
     else:
@@ -39,7 +49,7 @@ def read_whitelist(path, reverse_complement=True):
 
 def read_counts(path):
     counts = {}
-    with open(path, "r", encoding="utf-8", newline="") as handle:
+    with flora_io.input_path(path).open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         for row in reader:
             barcode = (row.get("barcode") or "").strip()
@@ -65,7 +75,7 @@ def knee_plot(counts, threshold_value, out_fn):
     plt.ylabel("Read counts")
     plt.axhline(y=threshold_value, color="r", linestyle="--", label="cell calling threshold")
     plt.legend()
-    plt.savefig(out_fn)
+    plt.savefig(flora_io.output_path(out_fn))
     plt.close()
 
 

@@ -1,11 +1,11 @@
 """Actual release binaries and processRead state, opt in via STRINGTIE_INPUT_BUILD."""
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import random
-import shlex
 import subprocess
 import tempfile
 import time
@@ -13,6 +13,24 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "packaging/stringtie_input"
+
+
+def load_builder():
+    spec = importlib.util.spec_from_file_location("stringtie_input_builder", PACKAGE / "build.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_lookup(binary, lookup, *args):
+    if lookup not in ("linear", "indexed"):
+        raise ValueError("invalid StringTie lookup mode")
+    if binary.is_symlink() or not binary.is_file():
+        raise ValueError(f"expected a regular test executable: {binary}")
+    return subprocess.run(
+        [str(binary), *args], env=dict(os.environ, STRINGTIE_INPUT_LOOKUP=lookup),
+        shell=False, check=True, capture_output=True, timeout=120,
+    )
 
 
 def records(pysam, header, adversarial=False):
@@ -78,11 +96,15 @@ class ReleaseParityTests(unittest.TestCase):
     def setUpClass(cls):
         import pysam
         cls.pysam = pysam
-        cls.build = Path(os.environ["STRINGTIE_INPUT_BUILD"]).resolve()
+        cls.builder = load_builder()
+        cls.build = Path(os.environ["STRINGTIE_INPUT_BUILD"]).resolve(strict=True)
         cls.stock = cls.build / "stringtie-2.2.2-stock"
         cls.cached = cls.build / "stringtie-2.2.2-same-start"
         cls.metadata = json.loads((cls.build / "build-provenance.json").read_text())
-        for binary in (cls.stock, cls.cached):
+        for name, binary in (("stock", cls.stock), ("same-start", cls.cached)):
+            if binary.is_symlink() or not binary.is_file():
+                raise ValueError(f"expected a regular release executable: {binary}")
+            cls.builder.verify(binary, cls.metadata["binaries"][name]["sha256"])
             if subprocess.check_output([str(binary), "--version"], text=True).strip() != "2.2.2":
                 raise AssertionError(f"unexpected version: {binary}")
 
@@ -96,25 +118,26 @@ class ReleaseParityTests(unittest.TestCase):
             count = make_bam(self.pysam, bam, adversarial=True)
             harnesses = []
             dependency = next((self.build / "dependency").glob("libdeflate-*/libdeflate.a"))
-            cxx = shlex.split(os.environ.get("CXX", "c++"))
+            cxx = self.builder.compiler_argv(os.environ.get("CXX", "c++"))
             flags = self.metadata.get("flags", {})
+            cppflags = self.builder.flag_argv(flags.get("cppflags", ""))
+            ldflags = self.builder.flag_argv(flags.get("ldflags", ""))
             for name in ("stock", "accelerated"):
                 source = self.build / name / "stringtie-2.2.2"
                 includes = ["-I" + str(source), "-I" + str(source / "gclib"), "-I" + str(source / "htslib")]
                 main = root / (name + "-main.o")
-                command = cxx + ["-std=c++11", "-O3", "-pthread", "-fsigned-char"] + includes + shlex.split(flags.get("cppflags", ""))
+                command = cxx + ["-std=c++11", "-O3", "-pthread", "-fsigned-char"] + includes + cppflags
                 subprocess.run(command + ["-Dmain=stringtie_original_main", "-c", str(source / "stringtie.cpp"), "-o", str(main)], check=True, capture_output=True)
                 exe = root / (name + "-process-read")
                 objects = list((source / "gclib").glob("*.o")) + [source / (n + ".o") for n in ("rlink", "tablemaker", "tmerge")]
                 subprocess.run(command + [str(PACKAGE / "tests/process_read.cpp"), str(main)] + [str(p) for p in objects]
                                + [str(source / "htslib/libhts.a"), str(dependency), "-lz", "-lbz2", "-llzma", "-lm"]
-                               + shlex.split(flags.get("ldflags", "")) + ["-o", str(exe)], check=True, capture_output=True)
+                               + ldflags + ["-o", str(exe)], check=True, capture_output=True)
                 harnesses.append(exe)
             for mode in ("short", "long", "mixed", "unitig", "nomulti"):
                 expected = None
                 for exe, lookup in [(harnesses[0], "linear"), (harnesses[1], "linear"), (harnesses[1], "indexed")]:
-                    result = subprocess.run([str(exe), str(bam), mode], env=dict(os.environ, STRINGTIE_INPUT_LOOKUP=lookup),
-                                            check=True, capture_output=True, timeout=120)
+                    result = run_lookup(exe, lookup, str(bam), mode)
                     self.assertEqual(result.stdout.count(b"CALL:"), count)
                     self.assertIn(b" P:", result.stdout, "fixture must exercise actual pair-count mutations")
                     if expected is None:
@@ -145,10 +168,10 @@ class ReleaseParityTests(unittest.TestCase):
                 for index, (binary, lookup) in enumerate(self.modes()):
                     out = root / f"{scenario}-{index}"
                     out.mkdir()
-                    command = [str(binary)] + options + ["-o", str(out / "assembly.gtf"), "-A", str(out / "abundance.tsv")]
+                    command = options + ["-o", str(out / "assembly.gtf"), "-A", str(out / "abundance.tsv")]
                     command += [str(bam), str(bam)] if scenario == "mixed" else [str(bam)]
                     start = time.perf_counter()
-                    subprocess.run(command, env=dict(os.environ, STRINGTIE_INPUT_LOOKUP=lookup), check=True, capture_output=True, timeout=120)
+                    run_lookup(binary, lookup, *command)
                     elapsed = time.perf_counter() - start
                     # Only CLI comments differ (binary/output paths); retain every data row verbatim.
                     data = {p.name: [line for line in p.read_text().splitlines() if not line.startswith("#")]
@@ -182,8 +205,7 @@ class ReleaseParityTests(unittest.TestCase):
             for i, (binary, lookup) in enumerate(self.modes()):
                 gtf = root / f"dense-{i}.gtf"
                 start = time.perf_counter()
-                subprocess.run([str(binary), "-L", "-p", "1", "-o", str(gtf), str(bam)],
-                               env=dict(os.environ, STRINGTIE_INPUT_LOOKUP=lookup), check=True, capture_output=True, timeout=120)
+                run_lookup(binary, lookup, "-L", "-p", "1", "-o", str(gtf), str(bam))
                 elapsed = time.perf_counter() - start
                 data = [line for line in gtf.read_text().splitlines() if not line.startswith("#")]
                 self.assertTrue(data)
@@ -196,8 +218,7 @@ class ReleaseParityTests(unittest.TestCase):
             merged = None
             for i, (binary, lookup) in enumerate(self.modes()):
                 out = root / f"merge-{i}.gtf"
-                subprocess.run([str(binary), "--merge", "-o", str(out), str(assemblies[0]), str(assemblies[0])],
-                               env=dict(os.environ, STRINGTIE_INPUT_LOOKUP=lookup), check=True, capture_output=True, timeout=120)
+                run_lookup(binary, lookup, "--merge", "-o", str(out), str(assemblies[0]), str(assemblies[0]))
                 data = [line for line in out.read_text().splitlines() if not line.startswith("#")]
                 self.assertTrue(data)
                 if merged is None:

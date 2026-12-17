@@ -599,6 +599,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# This value becomes part of filenames before any downstream stage runs.
+case "${SAMPLE_ID}" in
+  ""|.|..|*/*|*\\*|*[[:cntrl:]]*)
+    echo "[ERROR] --sample-id must be a single filename component." >&2
+    exit 1
+    ;;
+esac
+
 if [[ "${GENOME_ALIGNER}" != bonefish && "${GENOME_ALIGNER}" != minimap2 ]]; then
   echo "[ERROR] --genome-aligner must be bonefish or minimap2." >&2
   exit 1

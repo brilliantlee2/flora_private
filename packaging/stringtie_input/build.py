@@ -12,20 +12,26 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[1]
+# Share download locations with setup-tools, but keep independent source
+# digests here for the exact revisions the patch and make targets expect.
+PINS = json.loads((REPOSITORY / "runtime-tools.json").read_text())["stringtie"]
 STRINGTIE = {
-    "url": "https://codeload.github.com/gpertea/stringtie/tar.gz/refs/tags/v2.2.2",
+    "url": PINS["source"]["url"],
     "sha256": "17382efe7240c0efb2ac5efd6493882d58797062b3cc713344fb1a0211cb8ce1",
     "root": "stringtie-2.2.2",
 }
 LIBDEFLATE = {
-    "url": "https://codeload.github.com/ebiggers/libdeflate/tar.gz/9b565afd996d8b798fc7b94cddcc7cfa49293050",
+    "url": PINS["libdeflate"]["url"],
     "sha256": "8bc23999e454da31b8117db932b859107f1023d144ce89b4165cb819bfacdf2d",
     "root": "libdeflate-9b565afd996d8b798fc7b94cddcc7cfa49293050",
 }
@@ -63,10 +69,14 @@ NEW_LOOP = """\tif(!mergeMode) {
 
 
 def sha256(path):
-    h = hashlib.sha256()
     with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(chunk)
+        return stream_sha256(stream)
+
+
+def stream_sha256(stream):
+    h = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        h.update(chunk)
     return h.hexdigest()
 
 
@@ -77,18 +87,26 @@ def verify(path, expected):
 
 
 def extract_verified(archive, destination, spec):
-    verify(archive, spec["sha256"])
-    if destination.exists():
+    if destination.exists() or destination.is_symlink():
         raise ValueError(f"refusing existing extraction directory: {destination}")
-    with tarfile.open(archive, "r:gz") as tar:
-        members = tar.getmembers()
-        for member in members:
-            path = Path(member.name)
-            if (path.is_absolute() or ".." in path.parts or not path.parts
-                    or path.parts[0] != spec["root"] or not (member.isfile() or member.isdir())):
-                raise ValueError(f"unsafe archive member: {member.name}")
-        destination.mkdir(parents=True)
-        tar.extractall(destination, members=members)
+    # Hash and unpack the same private snapshot, even if the original
+    # archive is replaced in a shared download directory during the build.
+    with tempfile.TemporaryFile() as snapshot:
+        with archive.open("rb") as source:
+            shutil.copyfileobj(source, snapshot)
+        snapshot.seek(0)
+        if stream_sha256(snapshot) != spec["sha256"]:
+            raise ValueError(f"SHA256 mismatch for {archive}")
+        snapshot.seek(0)
+        with tarfile.open(fileobj=snapshot, mode="r:gz") as tar:
+            members = tar.getmembers()
+            for member in members:
+                path = Path(member.name)
+                if (path.is_absolute() or ".." in path.parts or not path.parts
+                        or path.parts[0] != spec["root"] or not (member.isfile() or member.isdir())):
+                    raise ValueError(f"unsafe archive member: {member.name}")
+            destination.mkdir(parents=True)
+            tar.extractall(destination, members=members)
     return destination / spec["root"]
 
 
@@ -114,32 +132,79 @@ def apply_accelerator(source):
 
 
 def obtain(path, spec, fetch):
-    if not path.exists():
-        if not fetch:
-            raise ValueError(f"missing {path}; supply archive or explicitly use --fetch")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        partial = path.with_suffix(path.suffix + ".part")
-        subprocess.run(["curl", "--fail", "--location", "--proto", "=https", "--retry", "2",
-                        "--output", str(partial), spec["url"]], check=True)
+    if path.is_file():
+        verify(path, spec["sha256"])
+        return path
+    if path.is_symlink() or path.exists():
+        raise ValueError(f"expected a regular archive: {path}")
+    if not fetch:
+        raise ValueError(f"missing {path}; supply archive or explicitly use --fetch")
+
+    # --fetch is for the standalone builder. Use the same host and redirect
+    # policy as setup-tools and never overwrite a racing destination.
+    sys.path.insert(0, str(HERE.parent))
+    try:
+        from setup_tools import download_archive
+    finally:
+        sys.path.pop(0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        partial = Path(scratch) / path.name
+        download_archive(spec["url"], partial)
         verify(partial, spec["sha256"])
-        partial.replace(path)
-    verify(path, spec["sha256"])
+        os.link(partial, path)
     return path
 
 
-def run(command, cwd, log):
+def flag_argv(value):
+    # GNU Make expands assignments before passing recipes to the shell.
+    # Allow ordinary compiler flags and quoted paths but no Make expansions,
+    # command separators, response files or executable plugin arguments.
+    if not re.fullmatch(r"""[\w /.,+:='\"%-]*""", value):
+        raise ValueError("unsafe build flags")
+    args = shlex.split(value)
+    for arg in args:
+        if arg.startswith(("-fplugin", "-specs", "--specs", "-wrapper", "-B",
+                           "-Xclang", "-Xlinker", "--config", "--ld-path",
+                           "-load", "-fpass-plugin", "-Wl,-plugin", "-Wl,--plugin")):
+            raise ValueError("unexpected compiler or linker option")
+    return args
+
+
+def compiler_argv(value):
+    args = flag_argv(value)
+    index = 1 if args and Path(args[0]).name in {"ccache", "sccache"} else 0
+    if len(args) <= index or not re.fullmatch(
+            r"(?:[\w.]+-)*(?:cc|c\+\+|gcc|g\+\+|clang|clang\+\+|icc|icpc|icx|icpx)(?:-?[\d.]+)?",
+            Path(args[index]).name):
+        raise ValueError("expected a C/C++ compiler")
+    for i in range(index + 1):
+        path = shutil.which(args[i])
+        if not path:
+            raise ValueError(f"Missing build tool: {args[i]}. Install a C/C++ compiler.")
+        args[i] = os.path.abspath(path)
+        if not re.fullmatch(r"[\w /.,+-]+", args[i]):
+            raise ValueError("unsafe compiler path for Make")
+    return args
+
+
+def run(command, cwd, log, env):
     print("Building:", " ".join(command), flush=True)
     with log.open("ab") as stream:
-        subprocess.run(command, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        subprocess.run(command, cwd=cwd, env=env, shell=False,
+                       stdout=stream, stderr=subprocess.STDOUT, check=True)
 
 
 def build_flags(environment):
-    return {
+    flags = {
         "cppflags": environment.get("CPPFLAGS", ""),
         "cflags": "-g -O3 " + environment.get("CFLAGS", ""),
         "cxxflags": "-g -O3 " + environment.get("CXXFLAGS", ""),
         "ldflags": environment.get("LDFLAGS", "-g"),
     }
+    for value in flags.values():
+        flag_argv(value)
+    return flags
 
 
 def main(argv=None):
@@ -155,15 +220,30 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.build_root.is_symlink():
+        parser.error("--build-root cannot be a symbolic link")
     root = args.build_root.resolve()
     if root.exists() or root == REPOSITORY or REPOSITORY in root.parents or root in REPOSITORY.parents:
         parser.error("--build-root must be a new directory outside this repository")
-    if any(char.isspace() for char in str(root)):
-        parser.error("upstream makefiles require a --build-root without whitespace")
+    if not re.fullmatch(r"[\w/.,+-]+", str(root)):
+        parser.error("upstream makefiles require a --build-root without whitespace or shell syntax")
     flags = build_flags(os.environ)
+    if not args.prepare_only:
+        make = shutil.which("make")
+        if not make:
+            raise ValueError("Missing build tool: make")
+        cc = shlex.join(compiler_argv(args.cc))
+        cxx_argv = compiler_argv(args.cxx)
+        cxx = shlex.join(cxx_argv)
+        env = os.environ.copy()
+        # Keep the active Conda/toolchain environment but ignore instructions
+        # to read other makefiles, evaluate expressions or override recipes.
+        for var in ("MAKEFLAGS", "MAKEFILES", "GNUMAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "MAKE", "AR"):
+            env.pop(var, None)
+        env.update(CC=cc, CXX=cxx)
     # Make paths survive cwd changes; no upstream build scripts are invoked.
-    root.mkdir(parents=True)
-    archive = obtain((args.archive or root / "stringtie.tar.gz").resolve(), STRINGTIE, args.fetch)
+    root.mkdir(mode=0o700, parents=True)
+    archive = obtain((args.archive or root / "stringtie.tar.gz").absolute(), STRINGTIE, args.fetch)
     stock = extract_verified(archive, root / "stock", STRINGTIE)
     accelerated = extract_verified(archive, root / "accelerated", STRINGTIE)
     apply_accelerator(accelerated)
@@ -180,40 +260,40 @@ def main(argv=None):
                 "flags": flags,
                 "commands": [], "binaries": {}}
     if not args.prepare_only:
-        dependency_archive = obtain((args.libdeflate_archive or root / "libdeflate.tar.gz").resolve(), LIBDEFLATE, args.fetch)
+        dependency_archive = obtain((args.libdeflate_archive or root / "libdeflate.tar.gz").absolute(), LIBDEFLATE, args.fetch)
         dependency = extract_verified(dependency_archive, root / "dependency", LIBDEFLATE)
-        command = ["make", f"-j{args.jobs}", "libdeflate.a", f"CC={args.cc}",
+        command = [make, f"-j{args.jobs}", "libdeflate.a", f"CC={cc}",
                    f"CPPFLAGS={flags['cppflags']}", f"CFLAGS={flags['cflags']}"]
         metadata["commands"].append(command)
-        run(command, dependency, root / "dependency.log")
+        run(command, dependency, root / "dependency.log", env)
         for name, source in [("stock", stock), ("same-start", accelerated)]:
             # This explicit target bypasses upstream build_lib.sh (which fetches dependencies).
-            command = ["make", f"-j{args.jobs}", "lib-static", f"CC={args.cc}",
+            command = [make, f"-j{args.jobs}", "lib-static", f"CC={cc}",
                        f"CPPFLAGS=-I{dependency} {flags['cppflags']}",
                        f"CFLAGS={flags['cflags']} -Wall -fvisibility=hidden -DHAVE_LIBDEFLATE -DHAVE_LIBLZMA",
                        f"LDFLAGS={flags['ldflags']}"]
             metadata["commands"].append(command)
-            run(command, source / "htslib", root / f"{name}.log")
-            command = ["make", f"-j{args.jobs}", "release", f"CXX={args.cxx}", f"LINKER={args.cxx}",
+            run(command, source / "htslib", root / f"{name}.log", env)
+            command = [make, f"-j{args.jobs}", "release", f"CXX={cxx}", f"LINKER={cxx}",
                        "LIBBZ2=-lbz2", "LIBLZMA=-llzma", f"LIBDEFLATE={dependency / 'libdeflate.a'}"]
             # Upstream appends its required C++ flags to environment CXXFLAGS,
             # but ignores CPPFLAGS. Fold both into its environment, not a make
             # command-line CXXFLAGS override (which would suppress BASEFLAGS).
             metadata["commands"].append(command)
-            release_env = dict(os.environ, CXXFLAGS=f"{flags['cxxflags']} {flags['cppflags']}",
+            release_env = dict(env, CXXFLAGS=f"{flags['cxxflags']} {flags['cppflags']}",
                                LDFLAGS=flags["ldflags"])
-            with (root / f"{name}.log").open("ab") as stream:
-                print("Building:", " ".join(command), flush=True)
-                subprocess.run(command, cwd=source, env=release_env, stdout=stream,
-                               stderr=subprocess.STDOUT, check=True)
+            run(command, source, root / f"{name}.log", release_env)
             output = root / f"stringtie-2.2.2-{name}"
-            shutil.copy2(source / "stringtie", output)
-            version = subprocess.check_output([str(output), "--version"], text=True).strip()
+            binary = source / "stringtie"
+            if not binary.is_file() or binary.is_symlink() or output.is_symlink() or output.exists():
+                raise ValueError("expected a newly built regular StringTie executable")
+            shutil.copy2(binary, output)
+            version = subprocess.check_output([str(output), "--version"], shell=False, text=True).strip()
             if version != "2.2.2":
                 raise ValueError(f"unexpected binary version: {version}")
             metadata["binaries"][name] = {"path": str(output), "sha256": sha256(output), "version": version,
                                           "patched": name != "stock"}
-        metadata["compiler"] = subprocess.check_output(shlex.split(args.cxx) + ["--version"], text=True).splitlines()[0]
+        metadata["compiler"] = subprocess.check_output(cxx_argv + ["--version"], shell=False, text=True).splitlines()[0]
     (root / "build-provenance.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(json.dumps(metadata["binaries"], indent=2))
     return 0
@@ -222,5 +302,5 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ValueError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"StringTie optional build failed: {error}; inspect build-root logs")

@@ -16,6 +16,25 @@ TOOLS = ("samtools", "minimap2", "stringtie", "gffread", "gffcompare")
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def stage_executables(directory):
+    root = Path(directory).resolve(strict=True)
+    stages = {}
+    for name in ("cluster_umis_allbam", "cell_umi_gene_table", "isoform_expression"):
+        path = (root / name).resolve(strict=True)
+        if path.parent != root or not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError(f"invalid executable in FLORA_TEST_BIN_DIR: {name}")
+        stages[name] = str(path)
+    return stages
+
+
+class StagePathTests(unittest.TestCase):
+    def test_stage_cannot_link_outside_selected_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "cluster_umis_allbam").symlink_to(sys.executable)
+            with self.assertRaisesRegex(ValueError, "invalid executable"):
+                stage_executables(tmp)
+
+
 @unittest.skipUnless(all(shutil.which(tool) for tool in TOOLS), "requires ONT assembly toolchain")
 class ExternalSmokeTests(unittest.TestCase):
     def test_assembly_remapping_and_primary_counting(self):
@@ -95,13 +114,14 @@ class ExternalSmokeTests(unittest.TestCase):
             self.assertEqual(len(saved), 2)
             stage_dir = os.environ.get("FLORA_TEST_BIN_DIR")
             if stage_dir:
+                stages = stage_executables(stage_dir)
                 corrected = root / "corrected.bam"
                 table, gene_matrix, tx_matrix = root / "table.tsv", root / "gene_matrix.tsv", root / "tx_matrix.tsv"
-                subprocess.run([str(Path(stage_dir) / "cluster_umis_allbam"), "--cell_gene_max_reads", "0",
+                subprocess.run([stages["cluster_umis_allbam"], "--cell_gene_max_reads", "0",
                                 "--output", str(corrected), str(args.output_bam)], check=True)
-                subprocess.run([str(Path(stage_dir) / "cell_umi_gene_table"), "--output", str(table),
+                subprocess.run([stages["cell_umi_gene_table"], "--output", str(table),
                                 "--gene-expression-output", str(gene_matrix), str(corrected)], check=True)
-                subprocess.run([str(Path(stage_dir) / "isoform_expression"), "--output", str(tx_matrix),
+                subprocess.run([stages["isoform_expression"], "--output", str(tx_matrix),
                                 str(corrected), str(args.transcript_assigns)], check=True)
                 self.assertEqual(len(table.read_text().splitlines()), 22)
                 self.assertEqual(gene_matrix.read_text().splitlines()[1], "G1\t1\t1\t1\t1")

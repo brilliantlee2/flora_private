@@ -1,5 +1,4 @@
 import importlib.util
-import os
 import subprocess
 import sys
 import tempfile
@@ -183,13 +182,13 @@ class CliTests(MatrixFixtureMixin, unittest.TestCase):
                 sys.executable,
                 str(SCRIPT_PATH),
                 "--input",
-                str(input_path),
+                str(input_path.absolute()),
                 "--output",
-                str(output_path),
+                str(output_path.absolute()),
             ],
             text=True,
             capture_output=True,
-            env=os.environ.copy(),
+            shell=False,
             check=False,
         )
 

@@ -3,12 +3,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <random>
 
 #include "edlib.h"
 #include "SimpleEditDistance.h"
 
 using namespace std;
 
+// Fixed, portable sequence for reproducible alignment test fixtures only.
+static std::minstd_rand0 testData(42);
 
 bool runRandomTests(int numTests, EdlibAlignMode mode, bool findAlignment);
 bool runTests();
@@ -38,7 +41,6 @@ int main(int argc, char* argv[]) {
         numRandomTests = static_cast<int>(strtol(argv[1], NULL, 10));
     }
 
-    srand(42);
     bool allTestsPassed = true;
 
     printf("Testing HW with alignment...\n");
@@ -79,7 +81,7 @@ int main(int argc, char* argv[]) {
 
 void fillRandomly(char* seq, int seqLength, int alphabetLength) {
     for (int i = 0; i < seqLength; i++)
-        seq[i] = static_cast<char>(rand()) % alphabetLength;
+        seq[i] = static_cast<char>(testData()) % alphabetLength;
 }
 
 // Returns true if all tests passed, false otherwise.
@@ -92,8 +94,8 @@ bool runRandomTests(int numTests, EdlibAlignMode mode, bool findAlignment) {
 
     for (int i = 0; i < numTests; i++) {
         bool failed = false;
-        int queryLength = 50 + rand() % 300;
-        int targetLength = 500 + rand() % 10000;
+        int queryLength = 50 + testData() % 300;
+        int targetLength = 500 + testData() % 10000;
         char* query = static_cast<char *>(malloc(sizeof(char) * queryLength));
         char* target = static_cast<char *>(malloc(sizeof(char) * targetLength));
         fillRandomly(query, queryLength, alphabetLength);
@@ -199,8 +201,8 @@ bool runRandomTests(int numTests, EdlibAlignMode mode, bool findAlignment) {
         free(target);
     }
 
-    printf(mode == EDLIB_MODE_HW ? "HW: " : mode == EDLIB_MODE_SHW ? "SHW: " : "NW: ");
-    printf(numTestsFailed == 0 ? "\x1B[32m" : "\x1B[31m");
+    fputs(mode == EDLIB_MODE_HW ? "HW: " : mode == EDLIB_MODE_SHW ? "SHW: " : "NW: ", stdout);
+    fputs(numTestsFailed == 0 ? "\x1B[32m" : "\x1B[31m", stdout);
     printf("%d/%d", numTests - numTestsFailed, numTests);
     printf("\x1B[0m");
     printf(" random tests passed!\n");
@@ -216,7 +218,7 @@ bool runRandomTests(int numTests, EdlibAlignMode mode, bool findAlignment) {
 bool executeTest(const char* query, int queryLength,
                  const char* target, int targetLength,
                  EdlibAlignMode mode) {
-    printf(mode == EDLIB_MODE_HW ? "HW:  " : mode == EDLIB_MODE_SHW ? "SHW: " : "NW:  ");
+    fputs(mode == EDLIB_MODE_HW ? "HW:  " : mode == EDLIB_MODE_SHW ? "SHW: " : "NW:  ", stdout);
 
     bool pass = true;
 
@@ -259,7 +261,7 @@ bool executeTest(const char* query, int queryLength,
         }
     }
 
-    printf(pass ? "\x1B[32m OK \x1B[0m\n" : "\x1B[31m FAIL \x1B[0m\n");
+    fputs(pass ? "\x1B[32m OK \x1B[0m\n" : "\x1B[31m FAIL \x1B[0m\n", stdout);
 
     delete [] endLocationsSimple;
     edlibFreeAlignResult(result);
@@ -436,7 +438,7 @@ bool test12() {
                                          target, static_cast<int>(std::strlen(target)),
                                          edlibNewAlignConfig(-1, EDLIB_MODE_HW,EDLIB_TASK_LOC, additionalEqualities, 24));
     bool pass = result.status == EDLIB_STATUS_OK && result.editDistance == 0;
-    printf(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n");
+    fputs(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n", stdout);
     edlibFreeAlignResult(result);
     return pass;
 }
@@ -453,7 +455,7 @@ bool test13() {
                                          target, static_cast<int>(std::strlen(target)),
                                          edlibNewAlignConfig(-1, EDLIB_MODE_HW, EDLIB_TASK_PATH, NULL, 0));
     bool pass = result.status == EDLIB_STATUS_OK && result.editDistance == 2;
-    printf(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n");
+    fputs(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n", stdout);
     edlibFreeAlignResult(result);
     return pass;
 }
@@ -470,7 +472,7 @@ bool test14() {
                                          target, static_cast<int>(std::strlen(target)),
                                          edlibNewAlignConfig(-1, EDLIB_MODE_SHW, EDLIB_TASK_PATH, NULL, 0));
     bool pass = result.status == EDLIB_STATUS_OK && result.editDistance == 2;
-    printf(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n");
+    fputs(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n", stdout);
     edlibFreeAlignResult(result);
     return pass;
 }
@@ -484,7 +486,7 @@ bool test15() {
                                          target, static_cast<int>(std::strlen(target)),
                                          edlibNewAlignConfig(-1, EDLIB_MODE_HW, EDLIB_TASK_LOC, NULL, 0));
     bool pass = result.status == EDLIB_STATUS_OK && result.editDistance == 3;
-    printf(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n");
+    fputs(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n", stdout);
     edlibFreeAlignResult(result);
     return pass;
 }
@@ -498,7 +500,7 @@ bool test16() {
                                          target, static_cast<int>(std::strlen(target)),
                                          edlibNewAlignConfig(-1, EDLIB_MODE_HW, EDLIB_TASK_LOC, NULL, 0));
     bool pass = result.status == EDLIB_STATUS_OK && result.editDistance == 3;
-    printf(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n");
+    fputs(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n", stdout);
     edlibFreeAlignResult(result);
     return pass;
 }
@@ -515,7 +517,7 @@ bool testCigar() {
         printf("Expected %s, got %s\n", expected, cigar);
     }
     printf("Cigar extended: ");
-    printf(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n");
+    fputs(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n", stdout);
     if (cigar) free(cigar);
 
     cigar = edlibAlignmentToCigar(alignment, 11, EDLIB_CIGAR_STANDARD);
@@ -526,7 +528,7 @@ bool testCigar() {
         printf("Expected %s, got %s\n", expected2, cigar);
     }
     printf("Cigar standard: ");
-    printf(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n");
+    fputs(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n", stdout);
     if (cigar) free(cigar);
 
     return pass;
@@ -546,7 +548,7 @@ bool testCustomEqualityRelation() {
                                                              additionalEqualities, 6));
     bool pass = result.status == EDLIB_STATUS_OK && result.editDistance == 1;
     edlibFreeAlignResult(result);
-    printf(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n");
+    fputs(pass ? "\x1B[32m""OK""\x1B[0m\n" : "\x1B[31m""FAIL""\x1B[0m\n", stdout);
     allPass = allPass && pass;
 
     return allPass;

@@ -1,11 +1,15 @@
 import argparse
 import logging
-import os
 import re
 
 import bioframe as bf
 import numpy as np
 import pandas as pd
+
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +102,7 @@ def load_gtf(args):
     ]
 
     df = pd.read_csv(
-        args.gtf,
+        flora_io.input_path(args.gtf),
         sep="\t",
         comment="#",
         header=None,
@@ -167,7 +171,7 @@ def iter_bed_chunks(path, chunk_size):
     cols = ["chrom", "start", "end", "name", "score", "strand"]
     block_offset = 0
     reader = pd.read_csv(
-        path,
+        flora_io.input_path(path),
         sep="\t",
         header=None,
         names=cols,
@@ -291,11 +295,12 @@ def main(args):
     init_logger(args)
 
     gtf = load_gtf(args)
-    open(args.output, "w").close()
+    output = flora_io.output_path(args.output)
+    output.write_bytes(b"")
     if gtf.shape[0] > 0:
         for i, bed_chunk in enumerate(iter_bed_chunks(args.bed, args.chunk_size), 1):
             df_chunk = process_bed_chunk(bed_chunk, gtf, args)
-            df_chunk.to_csv(args.output, sep="\t", index=False, header=False, mode="a")
+            df_chunk.to_csv(output, sep="\t", index=False, header=False, mode="a")
             logger.info(
                 "Processed gene-assignment chunk %s: bed_rows=%s reads=%s",
                 i,

@@ -35,6 +35,7 @@ const PYTHON_ASSETS: &[(&str, &[u8])] = &[
     ("build_report.pyc", pyc!("build_report.pyc")),
     ("cell_umi_gene_table.pyc", pyc!("cell_umi_gene_table.pyc")),
     ("cluster_umis_allbam.pyc", pyc!("cluster_umis_allbam.pyc")),
+    ("flora_io.pyc", pyc!("flora_io.pyc")),
     ("gene_expression.pyc", pyc!("gene_expression.pyc")),
     (
         "generate_26bp_whitelists.pyc",

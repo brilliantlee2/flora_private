@@ -5,6 +5,11 @@ from array import array
 
 import numpy as np
 
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
+
 READ_QUALITY_TRIM_LENGTH = 10
 READ_LENGTH_HIST_UPPER_QUANTILE = 0.995
 
@@ -28,7 +33,7 @@ def parse_args():
 
 def fastq_iter(path):
     opener = gzip.open if str(path).endswith(".gz") else open
-    with opener(path, "rt") as handle:
+    with opener(flora_io.input_path(path), "rt") as handle:
         while True:
             title = next(handle, None)
             if title is None:
@@ -151,11 +156,11 @@ def main():
             },
         }
 
-    with open(args.output_json, "w", encoding="utf-8") as handle:
+    with open(flora_io.output_path(args.output_json), "w", encoding="utf-8") as handle:
         json.dump(payload, handle)
 
     if args.output_fastq_count:
-        with open(args.output_fastq_count, "w", encoding="utf-8") as handle:
+        with open(flora_io.output_path(args.output_fastq_count), "w", encoding="utf-8") as handle:
             handle.write(f"{payload['n_reads']}\n")
 
     print(args.output_json)

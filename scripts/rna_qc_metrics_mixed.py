@@ -1,5 +1,4 @@
 import argparse
-import os
 import gzip
 import re
 
@@ -7,6 +6,11 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import pysam
 import seaborn as sns
+
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
 
 
 def parse_args():
@@ -65,7 +69,7 @@ def parse_args():
 
 
 def count_bam_reads(bam_path):
-    bam = pysam.AlignmentFile(bam_path, "rb")
+    bam = pysam.AlignmentFile(str(flora_io.input_path(bam_path)), "rb")
     stats = bam.get_index_statistics()
     n_reads = int(sum(contig.mapped for contig in stats))
     bam.close()
@@ -73,7 +77,7 @@ def count_bam_reads(bam_path):
 
 
 def count_bam_aligned_unique_reads(bam_path):
-    bam = pysam.AlignmentFile(bam_path, "rb")
+    bam = pysam.AlignmentFile(str(flora_io.input_path(bam_path)), "rb")
     read_ids = set()
     for align in bam.fetch(until_eof=True):
         if align.is_unmapped:
@@ -84,7 +88,7 @@ def count_bam_aligned_unique_reads(bam_path):
 
 
 def summarize_bam_alignments(bam_path):
-    bam = pysam.AlignmentFile(bam_path, "rb")
+    bam = pysam.AlignmentFile(str(flora_io.input_path(bam_path)), "rb")
     summary = {
         "bam_records": 0,
         "mapped_primary_alignments": 0,
@@ -109,7 +113,7 @@ def summarize_bam_alignments(bam_path):
 def count_fastq_reads(fastq_path):
     opener = gzip.open if str(fastq_path).endswith(".gz") else open
     n_lines = 0
-    with opener(fastq_path, "rt") as handle:
+    with opener(flora_io.input_path(fastq_path), "rt") as handle:
         for _ in handle:
             n_lines += 1
     if n_lines % 4 != 0:
@@ -141,7 +145,7 @@ def is_known_gene(gene_name):
 
 def load_transcript_assignments(path):
     df = pd.read_csv(
-        path,
+        flora_io.input_path(path),
         sep="\t",
         header=None,
         names=["read_id", "status", "score", "gene", "transcript_id"],
@@ -152,7 +156,7 @@ def load_transcript_assignments(path):
 
 
 def count_read_tags(path):
-    tag_df = pd.read_csv(path, sep="\t", dtype=str).fillna("")
+    tag_df = pd.read_csv(flora_io.input_path(path), sep="\t", dtype=str).fillna("")
     if "read_id" not in tag_df.columns:
         raise ValueError(f"Missing read_id column in {path}")
     tag_df["read_id"] = tag_df["read_id"].astype(str).str.strip()
@@ -161,7 +165,7 @@ def count_read_tags(path):
 
 
 def load_barcode_validity_summary(path):
-    df = pd.read_csv(path, sep="\t")
+    df = pd.read_csv(flora_io.input_path(path), sep="\t")
     if df.empty:
         return {}
     return df.iloc[0].to_dict()
@@ -170,9 +174,9 @@ def load_barcode_validity_summary(path):
 def load_glycine_total_full_length_reads(path):
     if path is None:
         return None
-    if not os.path.exists(path):
+    if not flora_io.local_path(path).is_file():
         return None
-    with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+    with flora_io.input_path(path).open("r", encoding="utf-8", errors="ignore") as handle:
         lines = [line.rstrip("\n") for line in handle]
 
     in_top_level_type_block = False
@@ -196,11 +200,11 @@ def load_glycine_total_full_length_reads(path):
 
 
 def load_glycine_summary_counts(path):
-    if path is None or not os.path.exists(path):
+    if path is None or not flora_io.local_path(path).is_file():
         return {}
     counts = {}
     in_summary = False
-    with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+    with flora_io.input_path(path).open("r", encoding="utf-8", errors="ignore") as handle:
         for line in handle:
             stripped = line.strip()
             if stripped == "Type\tRead_count\tRead_proportion(%)":
@@ -218,7 +222,7 @@ def load_glycine_summary_counts(path):
 def main():
     args = parse_args()
 
-    df = pd.read_csv(args.cell_umi_gene_tsv, sep="\t")
+    df = pd.read_csv(flora_io.input_path(args.cell_umi_gene_tsv), sep="\t")
 
     required_cols = {"read_id", "gene", "barcode", "umi"}
     missing = required_cols - set(df.columns)
@@ -347,7 +351,7 @@ def main():
         axis=1,
     )
 
-    formatted_metrics_df.to_csv("rna_qc_metrics.tsv", sep="\t", index=False)
+    formatted_metrics_df.to_csv(flora_io.output_path("rna_qc_metrics.tsv"), sep="\t", index=False)
 
     def metric_value(name):
         return metrics.get(name, "")
@@ -409,7 +413,7 @@ def main():
         else f"{row['Value']:,}",
         axis=1,
     )
-    report_df.to_csv("single_cell_report_metrics.tsv", sep="\t", index=False)
+    report_df.to_csv(flora_io.output_path("single_cell_report_metrics.tsv"), sep="\t", index=False)
 
     print("\nRNA QC Metrics")
     print(formatted_metrics_df.to_string(index=False))
@@ -423,7 +427,7 @@ def main():
             "mito_percent": mito_percent_per_cell.reindex(reads_per_cell.index).values,
         }
     )
-    per_cell_qc.to_csv("per_cell_qc.tsv", sep="\t", index=False)
+    per_cell_qc.to_csv(flora_io.output_path("per_cell_qc.tsv"), sep="\t", index=False)
 
     plot_df = per_cell_qc.melt(
         id_vars="barcode",
@@ -459,7 +463,7 @@ def main():
 
     fig.suptitle("RNA Violin Plot", fontsize=18)
     plt.tight_layout()
-    plt.savefig("rna_violin_plot.png", dpi=300, bbox_inches="tight")
+    plt.savefig(flora_io.output_path("rna_violin_plot.png"), dpi=300, bbox_inches="tight")
     plt.show()
 
 

@@ -3,10 +3,13 @@ import argparse
 import csv
 import re
 import sys
-import xml.etree.ElementTree as ET
 from itertools import product
-from pathlib import Path
 from zipfile import ZipFile
+
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
 
 
 VALID_BC_RE = re.compile(r"^[ACGT]{10}$")
@@ -18,7 +21,7 @@ def reverse_complement(seq):
 
 def read_plain_barcodes(path):
     barcodes = []
-    with open(path, "r", encoding="utf-8-sig") as handle:
+    with flora_io.input_path(path).open("r", encoding="utf-8-sig") as handle:
         sample = handle.read(4096)
         handle.seek(0)
         if "," in sample or "\t" in sample:
@@ -47,10 +50,20 @@ def read_plain_barcodes(path):
     return barcodes
 
 
+def _xlsx_xml(zf, name):
+    from defusedxml import ElementTree
+
+    # Only the two fixed XML parts of a barcode workbook are read.
+    if zf.getinfo(name).file_size > 64 * 1024 * 1024:
+        raise ValueError(f"Oversized XML part in barcode workbook: {name}")
+    with zf.open(name) as part:
+        return ElementTree.parse(part, forbid_dtd=True).getroot()
+
+
 def _xlsx_shared_strings(zf):
     if "xl/sharedStrings.xml" not in zf.namelist():
         return []
-    root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+    root = _xlsx_xml(zf, "xl/sharedStrings.xml")
     ns = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     values = []
     for item in root.findall("x:si", ns):
@@ -60,10 +73,10 @@ def _xlsx_shared_strings(zf):
 
 
 def read_xlsx_barcodes(path, sequence_column_name="序列"):
-    with ZipFile(path) as zf:
+    with ZipFile(flora_io.input_path(path)) as zf:
         shared_strings = _xlsx_shared_strings(zf)
         sheet_name = "xl/worksheets/sheet1.xml"
-        root = ET.fromstring(zf.read(sheet_name))
+        root = _xlsx_xml(zf, sheet_name)
     ns = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 
     rows = []
@@ -93,7 +106,7 @@ def read_xlsx_barcodes(path, sequence_column_name="序列"):
 
 
 def read_10bp_barcodes(path):
-    path = Path(path)
+    path = flora_io.local_path(path)
     if path.suffix.lower() == ".xlsx":
         barcodes = read_xlsx_barcodes(path)
     else:
@@ -124,13 +137,13 @@ def write_whitelists(barcodes, middle_3p, middle_5p, out_3p, out_5p):
         raise ValueError("5p barcode reverse-complement list has duplicates.")
 
     count_3p = 0
-    with open(out_3p, "w", encoding="utf-8") as handle:
+    with open(flora_io.output_path(out_3p), "w", encoding="utf-8") as handle:
         for left, right in product(barcodes, repeat=2):
             handle.write(f"{left}{middle_3p}{right}\n")
             count_3p += 1
 
     count_5p = 0
-    with open(out_5p, "w", encoding="utf-8") as handle:
+    with open(flora_io.output_path(out_5p), "w", encoding="utf-8") as handle:
         for left, right in product(barcodes_5p, repeat=2):
             handle.write(f"{left}{middle_5p}{right}\n")
             count_5p += 1
@@ -148,8 +161,8 @@ def main():
     args = parser.parse_args()
 
     barcodes = read_10bp_barcodes(args.barcode_list_10bp)
-    Path(args.out_3p).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out_5p).parent.mkdir(parents=True, exist_ok=True)
+    flora_io.output_path(args.out_3p).parent.mkdir(parents=True, exist_ok=True)
+    flora_io.output_path(args.out_5p).parent.mkdir(parents=True, exist_ok=True)
     count_3p, count_5p = write_whitelists(
         barcodes=barcodes,
         middle_3p=args.middle_3p,

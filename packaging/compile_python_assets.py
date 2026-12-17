@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
-import marshal
 import py_compile
 import sys
 from pathlib import Path
@@ -28,12 +27,6 @@ def code_filenames(code: object) -> set[str]:
     return filenames
 
 
-def load_code(path: Path) -> object:
-    with path.open("rb") as handle:
-        handle.read(16)
-        return marshal.load(handle)
-
-
 def main() -> int:
     args = parse_args()
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 11):
@@ -47,6 +40,12 @@ def main() -> int:
         source = source.resolve(strict=True)
         output = args.output_dir / f"{source.stem}.pyc"
         public_name = f"{args.public_prefix.rstrip('/')}/{source.name}"
+        # Check only a code object produced here. Never deserialize a file
+        # that could have been replaced in the output directory.
+        data = source.read_bytes()
+        filenames = code_filenames(compile(data, public_name, "exec", dont_inherit=True))
+        if filenames != {public_name}:
+            raise SystemExit(f"Unexpected code filenames in {output}: {sorted(filenames)}")
         py_compile.compile(
             str(source),
             cfile=str(output),
@@ -54,11 +53,11 @@ def main() -> int:
             doraise=True,
             invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
         )
-        filenames = code_filenames(load_code(output))
-        if filenames != {public_name}:
-            raise SystemExit(
-                f"Unexpected code filenames in {output}: {sorted(filenames)}"
-            )
+        # The checked-hash header ties py_compile's input to the bytes above.
+        with output.open("rb") as handle:
+            header = handle.read(16)
+        if header != importlib.util.MAGIC_NUMBER + (3).to_bytes(4, "little") + importlib.util.source_hash(data):
+            raise SystemExit(f"Invalid checked-hash bytecode header in {output}")
 
     cache_tag = sys.implementation.cache_tag or "unknown"
     (args.output_dir.parent / "PYTHON_ABI.txt").write_text(

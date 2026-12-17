@@ -13,6 +13,12 @@ the native-library search paths. These changes allow the dependency to build
 with newer CMake versions and on Linux systems that install Edlib under
 lib64.
 
+The vendored command-line example also checks its arguments without copying
+options into fixed-size buffers. The example and tests use literal output for
+non-format text, and the tests use a seeded C++ random engine. The upstream
+Travis release configuration and standalone Dockerfile are omitted. Flora
+does not use them to build the library.
+
 Upstream projects:
 
 - edlib-rs: https://github.com/jean-pierreBoth/edlib-rs

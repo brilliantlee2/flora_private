@@ -19,6 +19,11 @@ from pathlib import Path
 
 import pandas as pd
 
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    import flora_io
+else:
+    from scripts import flora_io
+
 
 BARCODE_RANK_MAX_POINTS = 20000
 BEAD_CHUNK_ROWS = 1_000_000
@@ -103,7 +108,8 @@ def parse_args():
 
 
 def read_tsv(path, required=True):
-    if not path or not Path(path).exists():
+    path = flora_io.local_path(path) if path else None
+    if path is None or not path.is_file():
         if required:
             raise FileNotFoundError(path)
         return pd.DataFrame()
@@ -398,10 +404,11 @@ def build_sample_rows(params):
 
 
 def parse_glycine_read_counts(path):
-    if not path or not Path(path).exists():
+    path = flora_io.local_path(path) if path else None
+    if path is None or not path.is_file():
         raise ValueError(f"Glycine statistics file does not exist: {path}")
 
-    lines = Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()
+    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
     try:
         summary_start = next(i for i, line in enumerate(lines) if line.strip() == "Summary")
         table_start = next(
@@ -490,23 +497,25 @@ def build_read_summary(report_df, qc_df, skip_glycine, glycine_stats):
 
 
 def load_whitelist(path):
-    if not path or not Path(path).exists():
+    path = flora_io.local_path(path) if path else None
+    if path is None or not path.is_file():
         return set()
     return {
         line.strip().split(",")[0]
-        for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()
         if line.strip()
     }
 
 
 def count_data_rows(path):
-    with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+    with flora_io.input_path(path).open("r", encoding="utf-8", errors="ignore") as handle:
         total = sum(1 for _ in handle)
     return max(0, total - 1)
 
 
 def barcode_rank_payload(path, whitelist_path):
-    if not path or not Path(path).exists():
+    path = flora_io.local_path(path) if path else None
+    if path is None or not path.is_file():
         return None
     total = count_data_rows(path)
     if total == 0:
@@ -580,7 +589,7 @@ def _finite_nonnegative_integer(value):
 
 
 def barnyard_summary_rows(path):
-    path = Path(path) if path else None
+    path = flora_io.local_path(path) if path else None
     if path is None or not path.is_file():
         _barnyard_warning(f"Barnyard summary TSV is missing: {path}")
         return None
@@ -716,7 +725,7 @@ def barnyard_payload(summary_path, per_cell_path):
     if summary_rows is None:
         return None
 
-    per_cell_path = Path(per_cell_path)
+    per_cell_path = flora_io.local_path(per_cell_path)
     if not per_cell_path.is_file():
         _barnyard_warning(f"Barnyard per-cell TSV is missing: {per_cell_path}")
         return None
@@ -808,7 +817,9 @@ def barnyard_payload(summary_path, per_cell_path):
 
 
 def beads_per_droplet_payload(path, barcode_to_cell_path=None):
-    if barcode_to_cell_path and Path(barcode_to_cell_path).exists():
+    if barcode_to_cell_path:
+        barcode_to_cell_path = flora_io.local_path(barcode_to_cell_path)
+    if barcode_to_cell_path and barcode_to_cell_path.is_file():
         hist = Counter()
         n_cells = 0
         for chunk in pd.read_csv(
@@ -826,7 +837,8 @@ def beads_per_droplet_payload(path, barcode_to_cell_path=None):
                 n_cells += 1
         xs = sorted(hist)
         return {"x": xs, "y": [hist[x] for x in xs], "n_cells": n_cells}
-    if not path or not Path(path).exists():
+    path = flora_io.local_path(path) if path else None
+    if path is None or not path.is_file():
         return {"x": [], "y": [], "n_cells": 0}
     cell_barcodes = defaultdict(set)
     usecols = None
@@ -879,7 +891,7 @@ def rna_cluster_payload(path):
         "total_counts",
         "status",
     ]
-    frame = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    frame = pd.read_csv(flora_io.input_path(path), sep="\t", dtype=str, keep_default_na=False)
     if frame.columns.tolist() != required_columns:
         raise ValueError(
             "RNA cluster TSV must contain exactly: " + ", ".join(required_columns)
@@ -923,9 +935,10 @@ def script_safe_json(value):
 
 
 def safe_read_json(path):
-    if not path or not Path(path).exists():
+    path = flora_io.local_path(path) if path else None
+    if path is None or not path.is_file():
         return {}
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def summary_rows(report_df, qc_df):
@@ -1999,7 +2012,7 @@ def main():
     if barnyard is not None:
         sections["barnyard_section"] = barnyard_report_section(barnyard)
     html_text = build_html(args, payload, sections)
-    Path(args.output_html).write_text(html_text, encoding="utf-8")
+    flora_io.output_path(args.output_html).write_text(html_text, encoding="utf-8")
     print(f"Wrote report: {args.output_html}")
 
 
