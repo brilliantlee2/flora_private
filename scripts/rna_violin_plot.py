@@ -1,7 +1,6 @@
 import argparse
 
 import matplotlib.pyplot as plt
-import pandas as pd
 import seaborn as sns
 
 if __name__ in ("__main__", "__mp_main__") and not __package__:
@@ -19,7 +18,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    per_cell_qc = pd.read_csv(flora_io.input_path(args.input), sep="\t")
+    per_cell_qc = flora_io.read_csv(args.input, sep="\t")
     plot_df = per_cell_qc.melt(
         id_vars="barcode",
         value_vars=["genes", "umis", "mito_percent"],

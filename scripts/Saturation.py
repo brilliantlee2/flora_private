@@ -63,9 +63,9 @@ def median_known_genes_per_cell(df_sub):
 def main():
     args = parse_args()
     if args.plot_existing_tsv:
-        res = pd.read_csv(flora_io.input_path(args.plot_existing_tsv), sep="\t")
+        res = flora_io.read_csv(args.plot_existing_tsv, sep="\t")
     else:
-        df = pd.read_csv(flora_io.input_path(args.input), sep="\t")
+        df = flora_io.read_csv(args.input, sep="\t")
         df = df.copy()
         df["barcode"] = df["barcode"].astype(str)
         df["gene"] = df["gene"].astype(str)
@@ -105,7 +105,7 @@ def main():
                 "saturation",
             ],
         )
-        res.to_csv(flora_io.output_path(args.output_tsv), sep="\t", index=False)
+        flora_io.write_csv(res, args.output_tsv, sep="\t", index=False)
 
     if plt is None:
         print("Warning: matplotlib is not installed; skipped saturation PNG output.")

@@ -63,7 +63,7 @@ def prefix_bed_name(name: str, prefix: str) -> str:
 
 
 def process_fasta(src: Path, dst: Path, prefix: str):
-    with src.open("r") as fin, flora_io.output_path(dst).open("w") as fout:
+    with flora_io.open_input(src, "r") as fin, flora_io.open_output(dst) as fout:
         for line in fin:
             if line.startswith(">"):
                 header = line[1:].rstrip("\n")
@@ -81,7 +81,7 @@ def process_fasta(src: Path, dst: Path, prefix: str):
 
 
 def process_chrom_sizes(src: Path, dst: Path, prefix: str):
-    with src.open("r") as fin, flora_io.output_path(dst).open("w") as fout:
+    with flora_io.open_input(src, "r") as fin, flora_io.open_output(dst) as fout:
         for line in fin:
             if not line.strip():
                 continue
@@ -93,7 +93,7 @@ def process_chrom_sizes(src: Path, dst: Path, prefix: str):
 
 
 def process_gtf(src: Path, dst: Path, prefix: str):
-    with src.open("r") as fin, flora_io.output_path(dst).open("w") as fout:
+    with flora_io.open_input(src, "r") as fin, flora_io.open_output(dst) as fout:
         for line in fin:
             if line.startswith("#"):
                 fout.write(line)
@@ -107,7 +107,7 @@ def process_gtf(src: Path, dst: Path, prefix: str):
 
 
 def process_bed(src: Path, dst: Path, prefix: str):
-    with src.open("r") as fin, flora_io.output_path(dst).open("w") as fout:
+    with flora_io.open_input(src, "r") as fin, flora_io.open_output(dst) as fout:
         for line in fin:
             if not line.strip():
                 continue
@@ -120,14 +120,14 @@ def process_bed(src: Path, dst: Path, prefix: str):
 
 
 def concatenate_text(inputs, output):
-    with flora_io.output_path(output).open("w") as fout:
+    with flora_io.open_output(output) as fout:
         for path in inputs:
-            with path.open("r") as fin:
+            with flora_io.open_input(path, "r") as fin:
                 shutil.copyfileobj(fin, fout)
 
 
 def run_samtools_faidx(genome_fa: Path):
-    samtools = shutil.which("samtools")
+    samtools = flora_io.tool_path("samtools")
     if samtools is None:
         print(f"[WARN] samtools not found; skipped faidx for {genome_fa}")
         return
@@ -138,7 +138,7 @@ def run_samtools_faidx(genome_fa: Path):
 
 def write_manifest(out_dir: Path, human_ref_dir: Path, mouse_ref_dir: Path, human_prefix: str, mouse_prefix: str):
     manifest = out_dir / "manifest.tsv"
-    with flora_io.output_path(manifest).open("w") as fout:
+    with flora_io.open_output(manifest) as fout:
         fout.write("key\tvalue\n")
         fout.write(f"human_ref_dir\t{human_ref_dir}\n")
         fout.write(f"mouse_ref_dir\t{mouse_ref_dir}\n")

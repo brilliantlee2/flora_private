@@ -101,8 +101,8 @@ def load_gtf(args):
         "attribute",
     ]
 
-    df = pd.read_csv(
-        flora_io.input_path(args.gtf),
+    df = flora_io.read_csv(
+        args.gtf,
         sep="\t",
         comment="#",
         header=None,
@@ -170,8 +170,8 @@ def normalize_bed_chunk(df, block_offset=0):
 def iter_bed_chunks(path, chunk_size):
     cols = ["chrom", "start", "end", "name", "score", "strand"]
     block_offset = 0
-    reader = pd.read_csv(
-        flora_io.input_path(path),
+    reader = flora_io.iter_csv(
+        path,
         sep="\t",
         header=None,
         names=cols,
@@ -295,18 +295,17 @@ def main(args):
     init_logger(args)
 
     gtf = load_gtf(args)
-    output = flora_io.output_path(args.output)
-    output.write_bytes(b"")
-    if gtf.shape[0] > 0:
-        for i, bed_chunk in enumerate(iter_bed_chunks(args.bed, args.chunk_size), 1):
-            df_chunk = process_bed_chunk(bed_chunk, gtf, args)
-            df_chunk.to_csv(output, sep="\t", index=False, header=False, mode="a")
-            logger.info(
-                "Processed gene-assignment chunk %s: bed_rows=%s reads=%s",
-                i,
-                len(bed_chunk),
-                len(df_chunk),
-            )
+    with flora_io.open_chunk_output(args.output) as stream:
+        if gtf.shape[0] > 0:
+            for i, bed_chunk in enumerate(iter_bed_chunks(args.bed, args.chunk_size), 1):
+                df_chunk = process_bed_chunk(bed_chunk, gtf, args)
+                flora_io.write_csv_chunk(df_chunk, stream, sep="\t", index=False, header=False, mode="a")
+                logger.info(
+                    "Processed gene-assignment chunk %s: bed_rows=%s reads=%s",
+                    i,
+                    len(bed_chunk),
+                    len(df_chunk),
+                )
 
 
 if __name__ == "__main__":

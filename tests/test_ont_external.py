@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import random
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,13 +22,22 @@ def stage_executables(directory):
     stages = {}
     for name in ("cluster_umis_allbam", "cell_umi_gene_table", "isoform_expression"):
         path = (root / name).resolve(strict=True)
-        if path.parent != root or not path.is_file() or not os.access(path, os.X_OK):
+        if (path.parent != root or not path.is_file() or not os.access(path, os.X_OK)
+                or (root.stat().st_mode | path.stat().st_mode) & stat.S_IWOTH):
             raise ValueError(f"invalid executable in FLORA_TEST_BIN_DIR: {name}")
         stages[name] = str(path)
     return stages
 
 
 class StagePathTests(unittest.TestCase):
+    def test_stage_rejects_world_writable_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("cluster_umis_allbam", "cell_umi_gene_table", "isoform_expression"):
+                (Path(tmp) / name).touch(mode=0o700)
+            (Path(tmp) / "cluster_umis_allbam").chmod(0o702)
+            with self.assertRaisesRegex(ValueError, "invalid executable"):
+                stage_executables(tmp)
+
     def test_stage_cannot_link_outside_selected_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "cluster_umis_allbam").symlink_to(sys.executable)

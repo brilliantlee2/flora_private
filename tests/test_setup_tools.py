@@ -160,7 +160,7 @@ class SetupToolsTests(unittest.TestCase):
                 cache.write_bytes(b"external")
 
             spec = dict(BUILD.STRINGTIE, sha256=hashlib.sha256(data).hexdigest())
-            with patch.dict(sys.modules, setup_tools=SETUP), patch.object(SETUP, "download_archive", race):
+            with patch.object(BUILD.setup_tools, "download_archive", race):
                 with self.assertRaises(FileExistsError):
                     BUILD.obtain(cache, spec, True)
             self.assertEqual(cache.read_bytes(), b"external")
@@ -173,11 +173,81 @@ class SetupToolsTests(unittest.TestCase):
         for value in ("-g $(shell other)", "-Ipath && other", "-Wl,-plugin,foreign", "@args"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 BUILD.build_flags({"CPPFLAGS": value})
-        with patch.object(BUILD.shutil, "which", side_effect=lambda name: "/bin/" + name):
+        with patch.object(BUILD, "build_tool", side_effect=lambda name, search: "/bin/" + name):
             self.assertEqual(BUILD.compiler_argv("ccache x86_64-conda-linux-gnu-c++ -O3"),
                              ["/bin/ccache", "/bin/x86_64-conda-linux-gnu-c++", "-O3"])
         self.assertEqual(BUILD.flag_argv("'-I/path with space' -Wl,-rpath,/lib"),
                          ["-I/path with space", "-Wl,-rpath,/lib"])
+
+    def test_build_environment_filters_make_overrides_and_unsafe_search_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            public = root / "public"
+            public.mkdir()
+            public.chmod(0o777)
+            controlled = root / "toolchain"
+            controlled.mkdir()
+            path = os.pathsep.join(("", ".", "relative", str(public), str(controlled)))
+            settings = {"PATH": path, "CXX": "clang++", "CFLAGS": "-O2", "SDKROOT": str(root),
+                        "CONDA_PREFIX": str(root), "MAKEFILES": "local", "MAKEFLAGS": "-k",
+                        "BASH_ENV": "startup", "LD_PRELOAD": "module", "PYTHONPATH": "local",
+                        "CCACHE_PREFIX": "wrapper", "UNRELATED_SECRET": "private"}
+            with patch.dict(os.environ, settings, clear=True):
+                env = SETUP.build_environment()
+                self.assertEqual(env["PATH"], str(controlled))
+                for key in ("CXX", "CFLAGS", "SDKROOT", "CONDA_PREFIX"):
+                    self.assertEqual(env[key], settings[key])
+                for key in ("MAKEFILES", "MAKEFLAGS", "BASH_ENV", "LD_PRELOAD", "PYTHONPATH",
+                            "CCACHE_PREFIX", "UNRELATED_SECRET"):
+                    self.assertNotIn(key, env)
+                self.assertEqual(os.environ["PATH"], path)
+
+    def test_compiler_path_preserves_alias_but_rejects_world_writable_tools(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            program = root / "clang"
+            program.write_bytes(executable("test"))
+            program.chmod(0o755)
+            alias = root / "clang++"
+            alias.symlink_to(program)
+            self.assertEqual(BUILD.compiler_argv(str(alias)), [str(alias)])
+            program.chmod(0o777)
+            with self.assertRaises(ValueError):
+                BUILD.compiler_argv(str(alias))
+
+    def test_archive_accepts_pinned_input_alias_and_rejects_moved_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache, source = root / "cache", root / "source"
+            source.write_bytes(b"archive")
+            cache.symlink_to(source)
+            spec = dict(BUILD.STRINGTIE, sha256=hashlib.sha256(b"archive").hexdigest())
+            self.assertEqual(BUILD.obtain(cache, spec, False), cache)
+            real_open = os.open
+
+            def replace_before_open(path, flags, *args, **kwargs):
+                source.unlink()
+                other = root / "other"
+                other.write_bytes(b"archive")
+                source.symlink_to(other)
+                return real_open(path, flags, *args, **kwargs)
+
+            with patch.object(os, "open", side_effect=replace_before_open), self.assertRaises(OSError):
+                BUILD.obtain(cache, spec, False)
+
+    def test_publish_rejects_bin_link_created_during_installation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stage, external = root / "stage", root / "external"
+            stage.mkdir()
+            external.mkdir()
+            (stage / SETUP.BONEFISH).write_text("new")
+            (stage / SETUP.RECEIPT).write_text("new")
+            (root / "bin").symlink_to(external)
+            with self.assertRaises((OSError, ValueError)):
+                SETUP.publish(stage, root / "bin", root / SETUP.RECEIPT, (SETUP.BONEFISH,))
+            self.assertEqual(list(external.iterdir()), [])
+            self.assertFalse((root / SETUP.RECEIPT).exists())
 
     @unittest.skipUnless(sys.version_info[:2] == (3, 11), "release bytecode uses CPython 3.11")
     def test_bytecode_matches_checked_hash_compile_with_public_filename(self):
@@ -214,10 +284,10 @@ class SetupToolsTests(unittest.TestCase):
             external = bin_dir / SETUP.STRINGTIE
             link = os.link
 
-            def introduce_collision(source, target):
-                if target == external:
+            def introduce_collision(source, target, **kwargs):
+                if target == external.name:
                     external.write_text("external")
-                link(source, target)
+                link(source, target, **kwargs)
 
             receipt = root / SETUP.RECEIPT
             with patch.object(SETUP.os, "link", side_effect=introduce_collision):

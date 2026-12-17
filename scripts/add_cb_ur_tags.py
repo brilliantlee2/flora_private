@@ -1,6 +1,5 @@
 import argparse
 import pysam
-import pandas as pd
 
 if __name__ in ("__main__", "__mp_main__") and not __package__:
     import flora_io
@@ -30,7 +29,7 @@ def parse_args():
 
 
 def load_tag_map(path, args):
-    df = pd.read_csv(flora_io.input_path(path), sep="\t", dtype=str).fillna("")
+    df = flora_io.read_csv(path, sep="\t", dtype=str).fillna("")
     required = [args.read_id_col, args.cb_col, args.ur_col]
     missing = [c for c in required if c not in df.columns]
     if missing:

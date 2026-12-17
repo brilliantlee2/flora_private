@@ -79,14 +79,16 @@ class BuilderTests(unittest.TestCase):
         compiler = os.environ.get("CXX", "c++")
         if not shutil.which(compiler):
             self.skipTest("C++11 compiler unavailable")
-        cxx = builder().compiler_argv(compiler)
+        mod = builder()
+        env = mod.setup_tools.tool_environment()
+        cxx = mod.compiler_argv(compiler, env["PATH"])
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp).resolve() / "index-test"
             subprocess.run([*cxx, "-std=c++11", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-I", str(PACKAGE), str(PACKAGE / "tests/same_start.cpp"),
-                            "-o", str(exe)], check=True)
+                            "-o", str(exe)], env=env, shell=False, check=True)
             self.assertTrue(exe.is_file() and not exe.is_symlink())
-            result = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            result = subprocess.run([str(exe)], env=env, shell=False, check=True, text=True, capture_output=True)
             self.assertIn("candidate regressions passed", result.stdout)
 
 

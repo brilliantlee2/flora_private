@@ -425,7 +425,7 @@ class ReportTemplateContractTests(unittest.TestCase):
             real_mkstemp = self.build_report.tempfile.mkstemp
 
             def recording_read_csv(*args, **kwargs):
-                if Path(args[0]) == per_cell_path:
+                if Path(args[0].name) == per_cell_path:
                     observed_reads.append(dict(kwargs))
                 return real_read_csv(*args, **kwargs)
 
@@ -465,7 +465,7 @@ class ReportTemplateContractTests(unittest.TestCase):
                 return descriptor, path
 
             def failing_per_cell_read(*args, **kwargs):
-                if Path(args[0]) == per_cell_path:
+                if Path(args[0].name) == per_cell_path:
                     raise ValueError("broken TSV")
                 return real_read_csv(*args, **kwargs)
 

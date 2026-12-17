@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import random
+import stat
 import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "packaging/stringtie_input"
@@ -22,15 +24,33 @@ def load_builder():
     return module
 
 
+def checked_executable(binary):
+    binary = binary.absolute()
+    if (binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK)
+            or (binary.parent.stat().st_mode | binary.stat().st_mode) & stat.S_IWOTH):
+        raise ValueError(f"unsafe test executable or directory: {binary}")
+    return binary
+
+
 def run_lookup(binary, lookup, *args):
     if lookup not in ("linear", "indexed"):
         raise ValueError("invalid StringTie lookup mode")
-    if binary.is_symlink() or not binary.is_file():
-        raise ValueError(f"expected a regular test executable: {binary}")
+    binary = checked_executable(binary)
     return subprocess.run(
         [str(binary), *args], env=dict(os.environ, STRINGTIE_INPUT_LOOKUP=lookup),
         shell=False, check=True, capture_output=True, timeout=120,
     )
+
+
+class LookupSecurityTests(unittest.TestCase):
+    def test_lookup_rejects_world_writable_binary(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run") as run:
+            binary = Path(tmp) / "stringtie"
+            binary.touch()
+            binary.chmod(0o702)
+            with self.assertRaisesRegex(ValueError, "test executable"):
+                run_lookup(binary, "linear", "--version")
+            run.assert_not_called()
 
 
 def records(pysam, header, adversarial=False):
@@ -102,8 +122,7 @@ class ReleaseParityTests(unittest.TestCase):
         cls.cached = cls.build / "stringtie-2.2.2-same-start"
         cls.metadata = json.loads((cls.build / "build-provenance.json").read_text())
         for name, binary in (("stock", cls.stock), ("same-start", cls.cached)):
-            if binary.is_symlink() or not binary.is_file():
-                raise ValueError(f"expected a regular release executable: {binary}")
+            checked_executable(binary)
             cls.builder.verify(binary, cls.metadata["binaries"][name]["sha256"])
             if subprocess.check_output([str(binary), "--version"], text=True).strip() != "2.2.2":
                 raise AssertionError(f"unexpected version: {binary}")

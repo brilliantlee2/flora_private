@@ -156,11 +156,11 @@ def main():
             },
         }
 
-    with open(flora_io.output_path(args.output_json), "w", encoding="utf-8") as handle:
+    with flora_io.open_output(args.output_json, encoding="utf-8") as handle:
         json.dump(payload, handle)
 
     if args.output_fastq_count:
-        with open(flora_io.output_path(args.output_fastq_count), "w", encoding="utf-8") as handle:
+        with flora_io.open_output(args.output_fastq_count, encoding="utf-8") as handle:
             handle.write(f"{payload['n_reads']}\n")
 
     print(args.output_json)

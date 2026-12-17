@@ -324,7 +324,7 @@ def parse_barcodes_field(value):
 
 
 def attach_core_metadata(per_cell, core_cells_debug_path):
-    core = pd.read_csv(flora_io.input_path(core_cells_debug_path), dtype=str).fillna("")
+    core = flora_io.read_csv(core_cells_debug_path, dtype=str).fillna("")
     if "cell_id" not in core.columns:
         raise ValueError("core_cells_debug.csv must contain cell_id")
 
@@ -366,9 +366,8 @@ def filter_per_cell_by_n_barcodes(per_cell, n_barcodes_values):
 
 
 def write_metric_table(path, values):
-    pd.DataFrame(list(values.items()), columns=["metric", "value"]).to_csv(
-        flora_io.output_path(path), sep="\t", index=False
-    )
+    frame = pd.DataFrame(list(values.items()), columns=["metric", "value"])
+    flora_io.write_csv(frame, path, sep="\t", index=False)
 
 
 def plot_barnyard(per_cell, out_base):
@@ -450,7 +449,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     filter_n_barcodes = parse_int_set(args.filter_n_barcodes)
 
-    df = pd.read_csv(flora_io.input_path(args.input), sep="\t", dtype=str)
+    df = flora_io.read_csv(args.input, sep="\t", dtype=str)
     per_cell_raw = build_per_cell_table(
         df,
         human_prefix=args.human_prefix,
@@ -478,11 +477,11 @@ def main():
     if filter_n_barcodes:
         filter_stats["filter_n_barcodes"] = ",".join(str(x) for x in filter_n_barcodes)
 
-    per_cell_raw.to_csv(flora_io.output_path(out_dir / "barnyard_per_cell_raw.tsv"), sep="\t", index=False)
-    removed.to_csv(flora_io.output_path(out_dir / "barnyard_ambient_removed_cells.tsv"), sep="\t", index=False)
-    per_cell.to_csv(flora_io.output_path(out_dir / "barnyard_per_cell.tsv"), sep="\t", index=False)
-    summary.to_csv(flora_io.output_path(out_dir / "barnyard_summary.tsv"), sep="\t", index=False)
-    purity.to_csv(flora_io.output_path(out_dir / "barnyard_overall_purity.tsv"), sep="\t", index=False)
+    flora_io.write_csv(per_cell_raw, out_dir / "barnyard_per_cell_raw.tsv", sep="\t", index=False)
+    flora_io.write_csv(removed, out_dir / "barnyard_ambient_removed_cells.tsv", sep="\t", index=False)
+    flora_io.write_csv(per_cell, out_dir / "barnyard_per_cell.tsv", sep="\t", index=False)
+    flora_io.write_csv(summary, out_dir / "barnyard_summary.tsv", sep="\t", index=False)
+    flora_io.write_csv(purity, out_dir / "barnyard_overall_purity.tsv", sep="\t", index=False)
     write_metric_table(out_dir / "barnyard_filter_summary.tsv", filter_stats)
 
     plot_barnyard(per_cell, str(out_dir / "barnyard_scatter"))

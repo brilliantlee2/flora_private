@@ -3,8 +3,10 @@
 import contextlib
 import gzip
 import io
+import os
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -15,6 +17,7 @@ import args_parser
 from scripts import (
     assign_transcripts,
     build_report,
+    build_mixed_species_reference,
     cluster_umis_allbam,
     flora_io,
     generate_26bp_whitelists,
@@ -53,6 +56,137 @@ class LocalIOTests(unittest.TestCase):
         self.assertEqual(table.to_dict("records"), [{"read_id": "r1", "cell_id": "c1"}])
         with self.assertRaises(ValueError):
             flora_io.output_path(link)
+
+    def test_readers_use_open_local_files_and_close_on_early_exit(self):
+        import pandas as pd
+        data = self.root / "input.csv.gz"
+        with gzip.open(data, "wt") as out:
+            out.write("id\n1\n2\n")
+        with patch.object(pd, "read_csv", wraps=pd.read_csv) as read:
+            self.assertEqual(flora_io.read_csv(data)["id"].tolist(), [1, 2])
+            self.assertTrue(read.call_args.args[0].closed)
+            with contextlib.closing(flora_io.iter_csv(data, chunksize=1)) as chunks:
+                self.assertEqual(next(chunks)["id"].tolist(), [1])
+                handle = read.call_args.args[0]
+                self.assertFalse(handle.closed)
+            self.assertTrue(handle.closed)
+
+    def test_input_replacement_is_rejected_before_parsing(self):
+        target = self.root / "input.csv"
+        other = self.root / "different.csv"
+        target.write_text("id\n1\n")
+        other.write_text("id\n2\n")
+        direct_open = os.open
+
+        def replace(name, flags, *args, **kwargs):
+            other.replace(target)
+            return direct_open(name, flags, *args, **kwargs)
+
+        with patch.object(os, "open", side_effect=replace), patch.object(build_report.pd, "read_csv") as read:
+            with self.assertRaisesRegex(ValueError, "Input changed"):
+                flora_io.read_csv(target)
+            read.assert_not_called()
+
+    def test_output_rejects_hard_links_and_special_files_without_truncation(self):
+        keep = self.root / "keep"
+        keep.write_bytes(b"unchanged")
+        linked, fifo = self.root / "linked", self.root / "fifo"
+        os.link(keep, linked)
+        os.mkfifo(fifo)
+        for path in (linked, fifo):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                with flora_io.open_output(path):
+                    self.fail("accepted non-private destination")
+        self.assertEqual(keep.read_bytes(), b"unchanged")
+
+    def test_replace_at_open_cannot_redirect_or_truncate_an_existing_file(self):
+        keep = self.root / "keep"
+        keep.write_bytes(b"unchanged")
+        target = self.root / "result"
+        direct_open = os.open
+
+        def swap(name, flags, *args, **kwargs):
+            if flags & os.O_WRONLY:
+                target.unlink()
+                target.symlink_to(keep)
+            return direct_open(name, flags, *args, **kwargs)
+
+        target.touch()
+        with patch.object(os, "open", side_effect=swap), self.assertRaises((ValueError, OSError)):
+            with flora_io.open_output(target):
+                self.fail("followed replacement")
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(keep.read_bytes(), b"unchanged")
+
+    def test_writes_stay_in_open_directory_if_it_is_renamed(self):
+        parent, moved, other = [self.root / name for name in ("parent", "moved", "other")]
+        parent.mkdir()
+        other.mkdir()
+        direct_open = os.open
+
+        def move(name, flags, *args, **kwargs):
+            if flags & os.O_WRONLY:
+                parent.rename(moved)
+                parent.symlink_to(other)
+            return direct_open(name, flags, *args, **kwargs)
+
+        with patch.object(os, "open", side_effect=move):
+            with flora_io.open_output(parent / "data", encoding="utf-8") as stream:
+                stream.write("expected")
+        self.assertFalse((other / "data").exists())
+        self.assertEqual((moved / "data").read_text(), "expected")
+
+    def test_csv_writer_preserves_compression_names_and_text(self):
+        import pandas as pd
+        frame = pd.DataFrame({"cell": ["甲", "a,b"], "count": [1, 2]})
+        for ext in (".csv", ".csv.gz", ".csv.bz2", ".csv.xz", ".csv.zip", ".csv.tar.gz"):
+            with self.subTest(ext=ext):
+                path = self.root / ("cells" + ext)
+                flora_io.write_csv(frame, path, index=False)
+                pd.testing.assert_frame_equal(pd.read_csv(path), frame)
+                if ext == ".csv.zip":
+                    with ZipFile(path) as zf:
+                        self.assertEqual(zf.namelist(), ["cells.csv"])
+                if ext == ".csv.tar.gz":
+                    self.assertEqual(path.read_bytes()[:2], b"\x1f\x8b")
+
+    def test_chunked_csv_keeps_every_record_and_archive_member(self):
+        import pandas as pd
+        for ext in (".tsv", ".tsv.gz", ".tsv.zip"):
+            with self.subTest(ext=ext), warnings.catch_warnings():
+                # pandas appends a member of the same name for each ZIP chunk.
+                warnings.filterwarnings("ignore", message="Duplicate name: .*", category=UserWarning)
+                target = self.root / ("reads" + ext)
+                target.write_bytes(b"old contents")
+                with flora_io.open_chunk_output(target) as stream:
+                    for value in ("first", "last"):
+                        frame = pd.DataFrame({"value": [value]})
+                        flora_io.write_csv_chunk(frame, stream, header=False, index=False, mode="a")
+                if ext == ".tsv.zip":
+                    with ZipFile(target) as zf:
+                        self.assertEqual(zf.namelist(), ["reads.tsv", "reads.tsv"])
+                        self.assertEqual([zf.read(i) for i in zf.infolist()], [b"first\n", b"last\n"])
+                else:
+                    data = flora_io.read_csv(target, header=None)
+                    self.assertEqual(data[0].tolist(), ["first", "last"])
+
+    def test_external_tools_skip_relative_and_world_writable_search_paths(self):
+        unsafe = self.root / "unsafe"
+        unsafe.mkdir()
+        unsafe.chmod(0o777)
+        safe = self.root / "safe"
+        safe.mkdir()
+        for folder in (safe, unsafe):
+            (folder / "samtools").touch(mode=0o755)
+        fasta = self.root / "-file with space.fa"
+        fasta.touch()
+        search = os.pathsep.join([".", "", str(unsafe), str(safe)])
+        with patch.dict(os.environ, PATH=search), patch.object(
+            build_mixed_species_reference.subprocess, "run"
+        ) as run:
+            build_mixed_species_reference.run_samtools_faidx(fasta)
+            self.assertEqual(run.call_args.args[0], [str(safe / "samtools"), "faidx", str(fasta)])
+            self.assertIs(run.call_args.kwargs["shell"], False)
 
     def test_derived_names_and_output_links_cannot_escape(self):
         for name in ("", ".", "..", "../other", "/absolute", "a/b", "a\\b", "a\nb"):
@@ -97,11 +231,15 @@ class LocalIOTests(unittest.TestCase):
     def test_bedtools_errors_clean_up_and_bam_path_is_one_argument(self):
         bam = self.root / "-reads with spaces.bam"
         bam.touch()
-        with patch.object(assign_transcripts.subprocess, "run", side_effect=OSError) as runner:
+        tool = self.root / "bedtools"
+        tool.touch(mode=0o755)
+        with patch.dict(os.environ, PATH=str(self.root)), patch.object(
+            assign_transcripts.subprocess, "run", side_effect=OSError
+        ) as runner:
             with self.assertRaises(OSError):
                 with assign_transcripts.bam_to_split_bed(bam):
                     self.fail("failed conversion returned a BED path")
-        self.assertEqual(runner.call_args.args[0], ["bedtools", "bamtobed", "-split", "-i", str(bam)])
+        self.assertEqual(runner.call_args.args[0], [str(tool), "bamtobed", "-split", "-i", str(bam)])
         self.assertFalse(Path(runner.call_args.kwargs["stdout"].name).exists())
 
     def test_merge_failure_preserves_preexisting_files(self):

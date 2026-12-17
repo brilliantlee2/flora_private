@@ -8,6 +8,7 @@ from the exact commit selected by the upstream StringTie build script.
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,13 +16,27 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
-import sys
 import tarfile
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[1]
+
+
+def _load_setup_tools():
+    # Load only the bundled sibling, including in the isolated bytecode release.
+    module_path = HERE.parent / ("setup_tools" + Path(__file__).suffix)
+    if module_path.is_symlink() or not module_path.is_file():
+        raise ImportError("Expected the bundled setup_tools module")
+    spec = importlib.util.spec_from_file_location("flora_setup_tools", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+setup_tools = _load_setup_tools()
 # Share download locations with setup-tools, but keep independent source
 # digests here for the exact revisions the patch and make targets expect.
 PINS = json.loads((REPOSITORY / "runtime-tools.json").read_text())["stringtie"]
@@ -69,8 +84,7 @@ NEW_LOOP = """\tif(!mergeMode) {
 
 
 def sha256(path):
-    with Path(path).open("rb") as stream:
-        return stream_sha256(stream)
+    return setup_tools.sha256(Path(path))
 
 
 def stream_sha256(stream):
@@ -92,7 +106,7 @@ def extract_verified(archive, destination, spec):
     # Hash and unpack the same private snapshot, even if the original
     # archive is replaced in a shared download directory during the build.
     with tempfile.TemporaryFile() as snapshot:
-        with archive.open("rb") as source:
+        with setup_tools.open_regular(archive) as source:
             shutil.copyfileobj(source, snapshot)
         snapshot.seek(0)
         if stream_sha256(snapshot) != spec["sha256"]:
@@ -128,31 +142,31 @@ def apply_accelerator(source):
     header = replace_once(header, "\treadlist.Clear();", "\tsame_start_candidates.clear();\n\treadlist.Clear();")
     (source / "rlink.cpp").write_text(cpp)
     (source / "rlink.h").write_text(header)
-    shutil.copyfile(HERE / "same_start_index.h", source / "same_start_index.h")
+    header_path = source / "same_start_index.h"
+    shutil.copyfile(HERE / "same_start_index.h", header_path)
+    verify(header_path, PINS["index_sha256"])
 
 
 def obtain(path, spec, fetch):
-    if path.is_file():
+    try:
         verify(path, spec["sha256"])
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError(f"expected a regular archive: {path}") from None
+    else:
         return path
-    if path.is_symlink() or path.exists():
-        raise ValueError(f"expected a regular archive: {path}")
     if not fetch:
         raise ValueError(f"missing {path}; supply archive or explicitly use --fetch")
 
     # --fetch is for the standalone builder. Use the same host and redirect
     # policy as setup-tools and never overwrite a racing destination.
-    sys.path.insert(0, str(HERE.parent))
-    try:
-        from setup_tools import download_archive
-    finally:
-        sys.path.pop(0)
     path.parent.mkdir(parents=True, exist_ok=True)
+    path = path.parent.resolve(strict=True) / path.name
     with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
         partial = Path(scratch) / path.name
-        download_archive(spec["url"], partial)
+        setup_tools.download_archive(spec["url"], partial)
         verify(partial, spec["sha256"])
-        os.link(partial, path)
+        setup_tools.link_new_file(partial, path)
     return path
 
 
@@ -171,20 +185,32 @@ def flag_argv(value):
     return args
 
 
-def compiler_argv(value):
+def build_tool(name, search_path):
+    found = shutil.which(name, path=search_path)
+    if not found:
+        raise ValueError(f"Missing build tool: {name}")
+    # Preserve the invocation name (clang++ may be a link to clang).
+    tool = Path(found).absolute()
+    target = tool.resolve(strict=True)
+    if (not target.is_file() or not os.access(target, os.X_OK)
+            or any(p.stat().st_mode & stat.S_IWOTH for p in (tool.parent, target.parent, target))):
+        raise ValueError(f"Unsafe build tool: {tool}")
+    if not re.fullmatch(r"[\w /.,+-]+", str(tool)):
+        raise ValueError("unsafe tool path for Make")
+    return str(tool)
+
+
+def compiler_argv(value, search_path=None):
     args = flag_argv(value)
     index = 1 if args and Path(args[0]).name in {"ccache", "sccache"} else 0
     if len(args) <= index or not re.fullmatch(
             r"(?:[\w.]+-)*(?:cc|c\+\+|gcc|g\+\+|clang|clang\+\+|icc|icpc|icx|icpx)(?:-?[\d.]+)?",
             Path(args[index]).name):
         raise ValueError("expected a C/C++ compiler")
+    if search_path is None:
+        search_path = setup_tools.tool_environment()["PATH"]
     for i in range(index + 1):
-        path = shutil.which(args[i])
-        if not path:
-            raise ValueError(f"Missing build tool: {args[i]}. Install a C/C++ compiler.")
-        args[i] = os.path.abspath(path)
-        if not re.fullmatch(r"[\w /.,+-]+", args[i]):
-            raise ValueError("unsafe compiler path for Make")
+        args[i] = build_tool(args[i], search_path)
     return args
 
 
@@ -227,19 +253,13 @@ def main(argv=None):
         parser.error("--build-root must be a new directory outside this repository")
     if not re.fullmatch(r"[\w/.,+-]+", str(root)):
         parser.error("upstream makefiles require a --build-root without whitespace or shell syntax")
-    flags = build_flags(os.environ)
+    env = setup_tools.tool_environment()
+    flags = build_flags(env)
     if not args.prepare_only:
-        make = shutil.which("make")
-        if not make:
-            raise ValueError("Missing build tool: make")
-        cc = shlex.join(compiler_argv(args.cc))
-        cxx_argv = compiler_argv(args.cxx)
+        make = build_tool("make", env["PATH"])
+        cc = shlex.join(compiler_argv(args.cc, env["PATH"]))
+        cxx_argv = compiler_argv(args.cxx, env["PATH"])
         cxx = shlex.join(cxx_argv)
-        env = os.environ.copy()
-        # Keep the active Conda/toolchain environment but ignore instructions
-        # to read other makefiles, evaluate expressions or override recipes.
-        for var in ("MAKEFLAGS", "MAKEFILES", "GNUMAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "MAKE", "AR"):
-            env.pop(var, None)
         env.update(CC=cc, CXX=cxx)
     # Make paths survive cwd changes; no upstream build scripts are invoked.
     root.mkdir(mode=0o700, parents=True)
@@ -288,12 +308,12 @@ def main(argv=None):
             if not binary.is_file() or binary.is_symlink() or output.is_symlink() or output.exists():
                 raise ValueError("expected a newly built regular StringTie executable")
             shutil.copy2(binary, output)
-            version = subprocess.check_output([str(output), "--version"], shell=False, text=True).strip()
+            version = subprocess.check_output([str(output), "--version"], env=env, shell=False, text=True).strip()
             if version != "2.2.2":
                 raise ValueError(f"unexpected binary version: {version}")
             metadata["binaries"][name] = {"path": str(output), "sha256": sha256(output), "version": version,
                                           "patched": name != "stock"}
-        metadata["compiler"] = subprocess.check_output(cxx_argv + ["--version"], shell=False, text=True).splitlines()[0]
+        metadata["compiler"] = subprocess.check_output(cxx_argv + ["--version"], env=env, shell=False, text=True).splitlines()[0]
     (root / "build-provenance.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(json.dumps(metadata["binaries"], indent=2))
     return 0

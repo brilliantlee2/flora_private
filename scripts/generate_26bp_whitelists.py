@@ -21,7 +21,7 @@ def reverse_complement(seq):
 
 def read_plain_barcodes(path):
     barcodes = []
-    with flora_io.input_path(path).open("r", encoding="utf-8-sig") as handle:
+    with flora_io.open_input(path, "r", encoding="utf-8-sig") as handle:
         sample = handle.read(4096)
         handle.seek(0)
         if "," in sample or "\t" in sample:
@@ -137,13 +137,13 @@ def write_whitelists(barcodes, middle_3p, middle_5p, out_3p, out_5p):
         raise ValueError("5p barcode reverse-complement list has duplicates.")
 
     count_3p = 0
-    with open(flora_io.output_path(out_3p), "w", encoding="utf-8") as handle:
+    with flora_io.open_output(out_3p, encoding="utf-8") as handle:
         for left, right in product(barcodes, repeat=2):
             handle.write(f"{left}{middle_3p}{right}\n")
             count_3p += 1
 
     count_5p = 0
-    with open(flora_io.output_path(out_5p), "w", encoding="utf-8") as handle:
+    with flora_io.open_output(out_5p, encoding="utf-8") as handle:
         for left, right in product(barcodes_5p, repeat=2):
             handle.write(f"{left}{middle_5p}{right}\n")
             count_5p += 1

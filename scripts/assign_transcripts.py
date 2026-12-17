@@ -60,9 +60,12 @@ def init_logger(args):
 @contextmanager
 def bam_to_split_bed(bam_path):
     bam = flora_io.input_path(bam_path)
+    bedtools = flora_io.tool_path("bedtools")
+    if bedtools is None:
+        raise FileNotFoundError("bedtools not found on an absolute, trusted PATH")
     with tempfile.NamedTemporaryFile(suffix=".split.bed") as bed:
         subprocess.run(
-            ["bedtools", "bamtobed", "-split", "-i", str(bam)],
+            [bedtools, "bamtobed", "-split", "-i", str(bam)],
             stdout=bed, check=True, shell=False,
         )
         yield bed.name
@@ -87,8 +90,8 @@ def load_gtf(gtf_path):
         "frame",
         "attribute",
     ]
-    df = pd.read_csv(
-        flora_io.input_path(gtf_path),
+    df = flora_io.read_csv(
+        gtf_path,
         sep="\t",
         comment="#",
         header=None,
@@ -138,8 +141,8 @@ def iter_bed_chunks(bed_path, chunk_size):
     carry = pd.DataFrame(columns=cols)
     block_offset = 0
 
-    reader = pd.read_csv(
-        flora_io.input_path(bed_path),
+    reader = flora_io.iter_csv(
+        bed_path,
         sep="\t",
         header=None,
         names=cols,
@@ -307,13 +310,12 @@ def main(args):
     n_chunks = 0
     n_rows = 0
 
-    with bam_to_split_bed(args.bam) as bed_path:
-        output.write_bytes(b"")
+    with bam_to_split_bed(args.bam) as bed_path, flora_io.open_chunk_output(output) as stream:
         if exons.shape[0] > 0:
             for n_chunks, bed_chunk in enumerate(iter_bed_chunks(bed_path, args.chunk_size), 1):
                 out = assign_transcripts_for_reads(bed_chunk, exons, args.mapq)
                 n_rows += len(out)
-                out.to_csv(output, sep="\t", index=False, header=False, mode="a")
+                flora_io.write_csv_chunk(out, stream, sep="\t", index=False, header=False, mode="a")
                 logger.info(
                     "Processed transcript-assignment chunk %s: bed_blocks=%s reads=%s",
                     n_chunks,

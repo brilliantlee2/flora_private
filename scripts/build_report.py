@@ -113,7 +113,7 @@ def read_tsv(path, required=True):
         if required:
             raise FileNotFoundError(path)
         return pd.DataFrame()
-    return pd.read_csv(path, sep="\t").fillna("")
+    return flora_io.read_csv(path, sep="\t").fillna("")
 
 
 def value_to_float(value):
@@ -508,7 +508,7 @@ def load_whitelist(path):
 
 
 def count_data_rows(path):
-    with flora_io.input_path(path).open("r", encoding="utf-8", errors="ignore") as handle:
+    with flora_io.open_input(path, "r", encoding="utf-8", errors="ignore") as handle:
         total = sum(1 for _ in handle)
     return max(0, total - 1)
 
@@ -546,7 +546,7 @@ def barcode_rank_payload(path, whitelist_path):
     is_true = []
     true_points = 0
     noise_points = 0
-    with open(path, "r", encoding="utf-8", errors="ignore", newline="") as handle:
+    with flora_io.open_input(path, "r", encoding="utf-8", errors="ignore", newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         for rank, row in enumerate(reader, start=1):
             barcode = str(row.get("barcode", "")).strip()
@@ -594,7 +594,7 @@ def barnyard_summary_rows(path):
         _barnyard_warning(f"Barnyard summary TSV is missing: {path}")
         return None
     try:
-        frame = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+        frame = flora_io.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
     except (OSError, UnicodeError, pd.errors.ParserError, ValueError) as exc:
         _barnyard_warning(f"cannot read Barnyard summary TSV {path}: {exc}")
         return None
@@ -748,7 +748,7 @@ def barnyard_payload(summary_path, per_cell_path):
         connection.execute("PRAGMA synchronous=OFF")
         connection.execute("CREATE TABLE seen (cell_id TEXT PRIMARY KEY)")
 
-        chunks = pd.read_csv(
+        chunks = flora_io.iter_csv(
             per_cell_path,
             sep="\t",
             dtype=str,
@@ -822,7 +822,7 @@ def beads_per_droplet_payload(path, barcode_to_cell_path=None):
     if barcode_to_cell_path and barcode_to_cell_path.is_file():
         hist = Counter()
         n_cells = 0
-        for chunk in pd.read_csv(
+        for chunk in flora_io.iter_csv(
             barcode_to_cell_path,
             chunksize=BEAD_CHUNK_ROWS,
             usecols=["cell", "barcode"],
@@ -842,11 +842,11 @@ def beads_per_droplet_payload(path, barcode_to_cell_path=None):
         return {"x": [], "y": [], "n_cells": 0}
     cell_barcodes = defaultdict(set)
     usecols = None
-    header = pd.read_csv(path, nrows=0)
+    header = flora_io.read_csv(path, nrows=0)
     candidates = [c for c in ["cell_id", "BC5n", "BC3n"] if c in header.columns]
     if {"cell_id", "BC5n", "BC3n"}.issubset(candidates):
         usecols = candidates
-    for chunk in pd.read_csv(path, chunksize=BEAD_CHUNK_ROWS, usecols=usecols):
+    for chunk in flora_io.iter_csv(path, chunksize=BEAD_CHUNK_ROWS, usecols=usecols):
         if not {"cell_id", "BC5n", "BC3n"}.issubset(chunk.columns):
             return {"x": [], "y": [], "n_cells": 0}
         for cell_id, bc5, bc3 in zip(chunk["cell_id"], chunk["BC5n"], chunk["BC3n"]):
@@ -891,7 +891,7 @@ def rna_cluster_payload(path):
         "total_counts",
         "status",
     ]
-    frame = pd.read_csv(flora_io.input_path(path), sep="\t", dtype=str, keep_default_na=False)
+    frame = flora_io.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
     if frame.columns.tolist() != required_columns:
         raise ValueError(
             "RNA cluster TSV must contain exactly: " + ", ".join(required_columns)
@@ -2012,7 +2012,8 @@ def main():
     if barnyard is not None:
         sections["barnyard_section"] = barnyard_report_section(barnyard)
     html_text = build_html(args, payload, sections)
-    flora_io.output_path(args.output_html).write_text(html_text, encoding="utf-8")
+    with flora_io.open_output(args.output_html, encoding="utf-8") as output:
+        output.write(html_text)
     print(f"Wrote report: {args.output_html}")
 
 

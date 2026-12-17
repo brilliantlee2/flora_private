@@ -144,8 +144,8 @@ def is_known_gene(gene_name):
 
 
 def load_transcript_assignments(path):
-    df = pd.read_csv(
-        flora_io.input_path(path),
+    df = flora_io.read_csv(
+        path,
         sep="\t",
         header=None,
         names=["read_id", "status", "score", "gene", "transcript_id"],
@@ -156,7 +156,7 @@ def load_transcript_assignments(path):
 
 
 def count_read_tags(path):
-    tag_df = pd.read_csv(flora_io.input_path(path), sep="\t", dtype=str).fillna("")
+    tag_df = flora_io.read_csv(path, sep="\t", dtype=str).fillna("")
     if "read_id" not in tag_df.columns:
         raise ValueError(f"Missing read_id column in {path}")
     tag_df["read_id"] = tag_df["read_id"].astype(str).str.strip()
@@ -165,7 +165,7 @@ def count_read_tags(path):
 
 
 def load_barcode_validity_summary(path):
-    df = pd.read_csv(flora_io.input_path(path), sep="\t")
+    df = flora_io.read_csv(path, sep="\t")
     if df.empty:
         return {}
     return df.iloc[0].to_dict()
@@ -176,7 +176,7 @@ def load_glycine_total_full_length_reads(path):
         return None
     if not flora_io.local_path(path).is_file():
         return None
-    with flora_io.input_path(path).open("r", encoding="utf-8", errors="ignore") as handle:
+    with flora_io.open_input(path, "r", encoding="utf-8", errors="ignore") as handle:
         lines = [line.rstrip("\n") for line in handle]
 
     in_top_level_type_block = False
@@ -204,7 +204,7 @@ def load_glycine_summary_counts(path):
         return {}
     counts = {}
     in_summary = False
-    with flora_io.input_path(path).open("r", encoding="utf-8", errors="ignore") as handle:
+    with flora_io.open_input(path, "r", encoding="utf-8", errors="ignore") as handle:
         for line in handle:
             stripped = line.strip()
             if stripped == "Type\tRead_count\tRead_proportion(%)":
@@ -222,7 +222,7 @@ def load_glycine_summary_counts(path):
 def main():
     args = parse_args()
 
-    df = pd.read_csv(flora_io.input_path(args.cell_umi_gene_tsv), sep="\t")
+    df = flora_io.read_csv(args.cell_umi_gene_tsv, sep="\t")
 
     required_cols = {"read_id", "gene", "barcode", "umi"}
     missing = required_cols - set(df.columns)
@@ -351,7 +351,7 @@ def main():
         axis=1,
     )
 
-    formatted_metrics_df.to_csv(flora_io.output_path("rna_qc_metrics.tsv"), sep="\t", index=False)
+    flora_io.write_csv(formatted_metrics_df, "rna_qc_metrics.tsv", sep="\t", index=False)
 
     def metric_value(name):
         return metrics.get(name, "")
@@ -413,7 +413,7 @@ def main():
         else f"{row['Value']:,}",
         axis=1,
     )
-    report_df.to_csv(flora_io.output_path("single_cell_report_metrics.tsv"), sep="\t", index=False)
+    flora_io.write_csv(report_df, "single_cell_report_metrics.tsv", sep="\t", index=False)
 
     print("\nRNA QC Metrics")
     print(formatted_metrics_df.to_string(index=False))
@@ -427,7 +427,7 @@ def main():
             "mito_percent": mito_percent_per_cell.reindex(reads_per_cell.index).values,
         }
     )
-    per_cell_qc.to_csv(flora_io.output_path("per_cell_qc.tsv"), sep="\t", index=False)
+    flora_io.write_csv(per_cell_qc, "per_cell_qc.tsv", sep="\t", index=False)
 
     plot_df = per_cell_qc.melt(
         id_vars="barcode",

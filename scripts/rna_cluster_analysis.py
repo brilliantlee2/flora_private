@@ -7,6 +7,7 @@ import argparse
 import csv
 import re
 import tempfile
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -63,7 +64,7 @@ def checked_add_uint64(current: np.ndarray, increment: np.ndarray) -> np.ndarray
 
 
 def _read_header(path: Path) -> list[str]:
-    with path.open("r", encoding="utf-8", newline="") as handle:
+    with flora_io.open_input(path, "r", encoding="utf-8", newline="") as handle:
         try:
             header = next(csv.reader(handle, delimiter="\t"))
         except StopIteration as exc:
@@ -108,14 +109,15 @@ def load_expression_matrix(
     blocks: list[sparse.csr_matrix] = []
     totals = np.zeros(len(cells), dtype=np.uint64)
 
-    with pd.read_csv(
+    chunks = flora_io.iter_csv(
         input_path,
         sep="\t",
         dtype=str,
         keep_default_na=False,
         chunksize=chunk_size,
-    ) as reader:
-        for frame in reader:
+    )
+    with closing(chunks):
+        for frame in chunks:
             gene_names = frame.iloc[:, 0].tolist()
             if any(not str(gene).strip() for gene in gene_names):
                 raise ValueError("gene-expression TSV contains a blank gene name")

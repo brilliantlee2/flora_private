@@ -3,7 +3,6 @@ import collections
 import csv
 import logging
 
-import pandas as pd
 import pysam
 from tqdm import tqdm
 
@@ -49,8 +48,8 @@ def init_logger(args):
 
 def load_transcript_assignments(path, chunk_size=1000000):
     read_to_tx = {}
-    reader = pd.read_csv(
-        flora_io.input_path(path),
+    reader = flora_io.iter_csv(
+        path,
         sep="\t",
         header=None,
         names=["read_id", "status", "score", "gene", "transcript_id"],
@@ -106,7 +105,7 @@ def write_matrix(output_path, txs, cells, umi_sets):
     for (tx, cell), umis in tqdm(umi_sets.items()):
         tx_cell_counts[tx][cell] = len(umis)
 
-    with flora_io.output_path(output_path).open("w", newline="") as handle:
+    with flora_io.open_output(output_path, newline="") as handle:
         writer = csv.writer(handle, delimiter="\t")
         writer.writerow(["transcript_id", *cols])
         for tx in tqdm(rows):

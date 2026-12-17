@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -437,6 +438,21 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
             ):
                 self.comparator._samtools({"samtools": program})
 
+    def test_samtools_ignores_relative_search_directories_and_rejects_unsafe_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tool = root / "samtools"
+            tool.touch(mode=0o700)
+            bam = root / "example.bam"
+            bam.touch()
+            for search, mode in ((os.path.relpath(root), 0o700), (str(root), 0o702)):
+                tool.chmod(mode)
+                with self.subTest(search=search), mock.patch.dict(os.environ, PATH=search), \
+                        mock.patch.object(subprocess, "run") as run:
+                    with self.assertRaisesRegex(self.comparator.ComparisonError, "samtools"):
+                        self.comparator._bam_records(bam, {"samtools": "samtools"})
+                    run.assert_not_called()
+
     def test_rejects_embedded_bam_index(self):
         with self.assertRaisesRegex(self.comparator.ComparisonError, "embedded BAM index"):
             self.comparator._bam_records(Path("data.bam##idx##external.bam"), {})
@@ -456,6 +472,14 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
             (root / "back").symlink_to(tree / "file")
             with self.assertRaisesRegex(self.comparator.ComparisonError, "escapes"):
                 self.comparator._validate_path(tree, Path("external/back"))
+
+    def test_hash_rejects_linked_parent_even_for_regular_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "file").write_bytes(b"data")
+            (root / "redirect").symlink_to(root)
+            with self.assertRaises(self.comparator.ComparisonError):
+                self.comparator.sha256_path(root / "redirect" / "file")
 
     def test_rejects_traversal_and_escaping_symlink(self):
         with tempfile.TemporaryDirectory() as temp:

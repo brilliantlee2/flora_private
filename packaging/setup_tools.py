@@ -2,6 +2,7 @@
 """Provision the pinned CPU Bonefish and Flora's indexed StringTie."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 from http.client import IncompleteRead
 import json
@@ -11,6 +12,7 @@ import platform
 import shlex
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -43,9 +45,33 @@ def platform_key():
     return f"{'macos' if system == 'darwin' else system}-{machine}"
 
 
+@contextmanager
+def open_regular(path):
+    # Keep offline archive aliases, but reject a replacement link at open
+    # and inspect the file we actually opened. Never block reading a FIFO.
+    target = path.resolve(strict=True)
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Expected a regular file: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
+
+
+def link_new_file(source, destination):
+    # Anchor publication in the selected directory, even if it is renamed.
+    directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.link(source, destination.name, dst_dir_fd=directory, follow_symlinks=False)
+    finally:
+        os.close(directory)
+
+
 def sha256(path):
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with open_regular(path) as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
@@ -98,10 +124,11 @@ def obtain_archive(spec, archive_dir, work):
         download_archive(spec["url"], path)
     else:
         cached = archive_dir / name
-        if not cached.is_file():
-            raise ValueError(f"Missing offline archive: {cached}")
-        with cached.open("rb") as source, path.open("xb") as dest:
-            shutil.copyfileobj(source, dest)
+        try:
+            with open_regular(cached) as source, path.open("xb") as dest:
+                shutil.copyfileobj(source, dest)
+        except FileNotFoundError as error:
+            raise ValueError(f"Missing offline archive: {cached}") from error
     if sha256(path) != spec["sha256"]:
         raise ValueError(f"SHA-256 mismatch for {path}; expected {spec['sha256']}")
     return path.resolve()
@@ -117,8 +144,33 @@ def extract_bonefish(archive, name, output):
     output.chmod(0o755)
 
 
+def tool_environment():
+    # Only pass settings needed by the selected toolchain. In particular,
+    # exclude Make overrides, shell startup files, loader hooks and secrets.
+    keys = ("HOME", "USER", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE",
+            "CONDA_PREFIX", "CONDA_BUILD_SYSROOT", "HOMEBREW_PREFIX", "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "CCACHE_DIR", "SCCACHE_DIR",
+            "CC", "CXX", "CPPFLAGS", "CFLAGS", "CXXFLAGS", "LDFLAGS")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    for key in ("PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH"):
+        directories = []
+        for entry in os.environ.get(key, "").split(os.pathsep):
+            if not os.path.isabs(entry):
+                continue
+            try:
+                mode = os.stat(entry).st_mode
+            except OSError:
+                continue
+            if stat.S_ISDIR(mode) and not mode & stat.S_IWOTH:
+                directories.append(entry)
+        if directories:
+            env[key] = os.pathsep.join(directories)
+    env.setdefault("PATH", os.defpath)
+    return env
+
+
 def build_environment():
-    env = dict(os.environ)
+    env = tool_environment()
     prefixes = []
     if conda_prefix := env.get("CONDA_PREFIX"):
         prefixes.append(Path(conda_prefix))
@@ -145,7 +197,8 @@ def build_stringtie(asset_root, source, libdeflate, build, jobs, output):
     builder = next((p for p in (builder_dir / "build.py", builder_dir / "build.pyc") if p.is_file()), None)
     if builder is None or not (builder_dir / "same_start_index.h").is_file():
         raise ValueError(f"Missing Flora StringTie build assets in {builder_dir}")
-    if builder.resolve() != builder or builder_dir.parent != Path(__file__).resolve().parent:
+    header = builder_dir / "same_start_index.h"
+    if builder.resolve() != builder or header.is_symlink() or builder_dir.parent != Path(__file__).resolve().parent:
         raise ValueError("Expected a bundled StringTie builder")
     # Run only our bundled script with the current interpreter in isolated
     # mode. Values are separate arguments, never interpolated into a shell.
@@ -162,14 +215,21 @@ def build_stringtie(asset_root, source, libdeflate, build, jobs, output):
         raise ValueError("StringTie build failed. Install the zlib, bzip2, and xz (liblzma) development libraries "
                          "or activate the Flora Conda environment and rerun setup-tools.")
     provenance = json.loads((build / "build-provenance.json").read_text())
-    shutil.copy2(build / STRINGTIE, output)
+    binary = build / STRINGTIE
+    if binary.is_symlink() or not binary.is_file():
+        raise ValueError("Expected a regular StringTie binary")
+    with open_regular(binary) as source_file, output.open("xb") as target:
+        shutil.copyfileobj(source_file, target)
+    if sha256(output) != provenance["binaries"]["same-start"]["sha256"]:
+        raise ValueError("StringTie build digest mismatch")
+    output.chmod(0o755)
     return {key: provenance[key] for key in ("patch", "compiler", "index_sha256", "patched_file_sha256", "flags")}
 
 
 def executable_version(path):
     if path.name not in (BONEFISH, STRINGTIE) or path.is_symlink() or not path.is_file():
         raise ValueError("Expected a staged Flora tool")
-    result = subprocess.run([str(path.resolve()), "--version"], shell=False,
+    result = subprocess.run([str(path.resolve()), "--version"], env=tool_environment(), shell=False,
                             capture_output=True, text=True, check=False)
     output = (result.stdout + result.stderr).strip()
     if result.returncode:
@@ -198,12 +258,14 @@ def verify_existing(receipt, bin_dir, installation, names):
 def publish(stage, bin_dir, receipt, names):
     bin_dir.mkdir(exist_ok=True)
     paths = [(stage / name, bin_dir / name) for name in names] + [(stage / RECEIPT, receipt)]
+    published = []
     try:
         for source, destination in paths:
             # Linking fails atomically if the user created a destination during the build.
-            os.link(source, destination)
+            link_new_file(source, destination)
+            published.append((source, destination))
     except BaseException:
-        for source, destination in reversed(paths):
+        for source, destination in reversed(published):
             if not destination.is_symlink() and destination.exists() and source.samefile(destination):
                 destination.unlink()
         raise

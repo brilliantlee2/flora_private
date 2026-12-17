@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -74,17 +75,29 @@ def _validate_path(root: Path, relative: PurePosixPath) -> Path:
 
 
 def sha256_path(path: Path) -> str:
-    if path.is_symlink():
-        # Hash the exact link text (including './'), never the target. Anchor
-        # the read to the containing directory without following a replacement link.
+    # Bind both reads to one directory. Hash link text (including './')
+    # verbatim, and never follow a link substituted for a regular file.
+    try:
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            payload = os.readlink(path.name, dir_fd=directory).encode("utf-8")
+            info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                target = os.readlink(path.name, dir_fd=directory)
+                return hashlib.sha256(target.encode("utf-8")).hexdigest()
+            if not stat.S_ISREG(info.st_mode):
+                raise ComparisonError(f"not a regular artifact: {path.name}")
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    raise ComparisonError(f"artifact replaced: {path.name}")
+                digest = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+                return digest.hexdigest()
         finally:
             os.close(directory)
-    else:
-        payload = path.read_bytes()
-    return hashlib.sha256(payload).hexdigest()
+    except OSError as error:
+        raise ComparisonError(f"unable to hash artifact: {path.name}") from error
 
 
 def _listed_paths(root: Path) -> set[str]:
@@ -200,22 +213,31 @@ def _bam_records(path: Path, metadata: dict) -> list[str]:
     # HTSlib interprets this separator as a second, independent index path.
     if "##idx##" in str(path):
         raise ComparisonError("embedded BAM index paths are forbidden")
-    executable = shutil.which(_samtools(metadata))
+    # Do not let the working directory supply an implicit samtools. Explicit
+    # FLORA_SAMTOOLS paths and symlinks from the active environment still work.
+    search = os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p))
+    executable = shutil.which(_samtools(metadata), path=search)
     if not executable:
         raise ComparisonError("samtools executable not found")
-    samtools = str(Path(executable).absolute())
+    tool = Path(executable).absolute()
+    if not tool.is_file() or any(
+        p.stat().st_mode & stat.S_IWOTH for p in (tool, tool.parent, tool.resolve().parent)
+    ):
+        raise ComparisonError("unsafe samtools executable or directory")
+    samtools = str(tool)
     path = path.absolute()
     checks = ([samtools, "quickcheck", "-v", str(path)],)
     if metadata.get("require_index", True):
         checks += ([samtools, "idxstats", str(path)],)
     for command in checks:
-        result = subprocess.run(command, text=True, capture_output=True, check=False)
+        result = subprocess.run(command, shell=False, text=True, capture_output=True, check=False)
         if result.returncode:
             raise ComparisonError(
                 f"BAM validation failed for {path.name}: {result.stderr.strip()}"
             )
     result = subprocess.run(
         [samtools, "view", "-h", "--no-PG", str(path)],
+        shell=False,
         text=True,
         capture_output=True,
         check=False,

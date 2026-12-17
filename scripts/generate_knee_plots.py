@@ -25,9 +25,9 @@ def revcomp(seq):
 
 def read_whitelist(path, reverse_complement=True):
     values = []
-    path = flora_io.input_path(path)
+    path = flora_io.local_path(path)
     if path.suffix == ".zip":
-        with zipfile.ZipFile(path) as zf:
+        with flora_io.open_input(path) as source, zipfile.ZipFile(source) as zf:
             if len(zf.namelist()) != 1:
                 raise ValueError(f"Expected one file inside {path}")
             member = zf.infolist()[0]
@@ -37,10 +37,10 @@ def read_whitelist(path, reverse_complement=True):
             with io.TextIOWrapper(zf.open(member), encoding="utf-8") as handle:
                 values = [line.strip() for line in handle if line.strip()]
     elif path.suffix == ".gz":
-        with gzip.open(path, "rt", encoding="utf-8") as handle:
+        with flora_io.open_input(path) as source, gzip.open(source, "rt", encoding="utf-8") as handle:
             values = [line.strip() for line in handle if line.strip()]
     else:
-        with open(path, "r", encoding="utf-8") as handle:
+        with flora_io.open_input(path, "r", encoding="utf-8") as handle:
             values = [line.strip() for line in handle if line.strip()]
     if reverse_complement:
         values = [revcomp(value) for value in values]
@@ -49,7 +49,7 @@ def read_whitelist(path, reverse_complement=True):
 
 def read_counts(path):
     counts = {}
-    with flora_io.input_path(path).open("r", encoding="utf-8", newline="") as handle:
+    with flora_io.open_input(path, "r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         for row in reader:
             barcode = (row.get("barcode") or "").strip()
