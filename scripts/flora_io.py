@@ -11,6 +11,10 @@ import stat
 from pathlib import Path
 
 
+# The XLSX reader and writer use the same SpreadsheetML vocabulary.
+SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+
 def local_path(value):
     """Return an absolute local path before handing it to pandas or HTSlib."""
     raw = os.fspath(value)

@@ -49,6 +49,7 @@ env/
 *.mmi
 *.bed
 chrom_sizes.tsv
+!tests/fixtures/ont_counting/tagged.bam
 !tests/fixtures/workflows/**/*.fastq
 !tests/fixtures/workflows/**/*.fa
 !tests/fixtures/workflows/**/*.gtf

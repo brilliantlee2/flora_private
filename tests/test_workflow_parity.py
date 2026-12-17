@@ -314,22 +314,26 @@ class WorkflowOracleFixtureTests(unittest.TestCase):
                             and artifact["classification"]
                             != "intentionally_absent"
                         ]
-                        for artifact in artifacts:
-                            relative = comparator._relative_path(artifact["path"])
-                            oracle = comparator._relative_path(artifact.get("oracle_path", artifact["path"]))
-                            source = comparator._validate_path(expected, oracle)
-                            destination = comparator._validate_path(actual, relative)
-                            self.assertFalse(destination.is_symlink() or destination.exists())
-                            destination.parent.mkdir(parents=True, exist_ok=True)
-                            if source.is_symlink():
-                                destination.symlink_to(os.readlink(source))
-                            elif "oracle_path" in artifact:
-                                import gzip
+                        with comparator._tree(expected) as tree:
+                            for artifact in artifacts:
+                                relative = comparator._relative_path(artifact["path"])
+                                oracle = comparator._relative_path(artifact.get("oracle_path", artifact["path"]))
+                                name = oracle.as_posix()
+                                destination = actual / relative
+                                self.assertFalse(any((actual / parent).is_symlink() for parent in relative.parents))
+                                self.assertFalse(destination.is_symlink() or destination.exists())
+                                destination.parent.mkdir(parents=True, exist_ok=True)
+                                if name in tree.links:
+                                    destination.symlink_to(tree.links[name])
+                                    continue
+                                with tree.open(name) as source, destination.open("xb") as dest:
+                                    if "oracle_path" in artifact:
+                                        import gzip
 
-                                with gzip.open(source, "rb") as input_handle:
-                                    destination.write_bytes(input_handle.read())
-                            else:
-                                shutil.copyfile(source, destination)
+                                        with gzip.open(source, "rb") as uncompressed:
+                                            shutil.copyfileobj(uncompressed, dest)
+                                    else:
+                                        shutil.copyfileobj(source, dest)
                         comparator.compare_tree(
                             expected, actual, manifest, scenario=scenario
                         )
@@ -405,7 +409,7 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
                     {
                         "path": "value.tsv",
                         "classification": "parsed_exact",
-                        "sha256": self.comparator.sha256_path(expected / "value.tsv"),
+                        "sha256": hashlib.sha256(b"key\tvalue\na\t1\n").hexdigest(),
                     }
                 ],
             }
@@ -418,6 +422,10 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
 
     indexed_bam = WORKFLOW_FIXTURES / "single/oracles/full/output/alignment/fixture_single.aligned.sorted.bam"
 
+    def _bam_records(self, path, metadata):
+        with self.comparator._tree(path.parent) as tree:
+            return self.comparator._bam_records(tree, path.name, metadata)
+
     def test_legacy_samtools_settings_use_active_pysam_without_launching_programs(self):
         # A missing pinned installation and a caller override must both work
         # on machines with only the Python dependency installed.
@@ -425,7 +433,7 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
                 mock.patch.object(subprocess, "run") as run:
             for name in (".conda-env/bin/samtools", "samtools", None):
                 with self.subTest(name=name):
-                    rows = self.comparator._bam_records(self.indexed_bam, {"samtools": name})
+                    rows = self._bam_records(self.indexed_bam, {"samtools": name})
                     self.assertTrue(any(line.startswith("@SQ") for line in rows))
                     self.assertFalse(any(line.startswith("@PG") for line in rows))
                     self.assertTrue(any(not line.startswith("@") for line in rows))
@@ -435,14 +443,14 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
         for name in ("./samtools", "bin/samtools", "../bin/samtools"):
             with self.subTest(name=name), mock.patch.dict(os.environ, FLORA_SAMTOOLS=name):
                 with self.assertRaisesRegex(self.comparator.ComparisonError, "absolute"):
-                    self.comparator._bam_records(self.indexed_bam, {})
+                    self._bam_records(self.indexed_bam, {})
 
     def test_manifest_cannot_select_arbitrary_programs(self):
         for program in ("other-tool", "/untrusted/samtools", "../bin/samtools", ["samtools"]):
             with self.subTest(program=program), self.assertRaisesRegex(
                 self.comparator.ComparisonError, "unapproved samtools"
             ):
-                self.comparator._bam_records(self.indexed_bam, {"samtools": program})
+                self._bam_records(self.indexed_bam, {"samtools": program})
 
     def test_samtools_ignores_relative_search_directories_and_unsafe_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -453,7 +461,7 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
                 tool.chmod(mode)
                 with self.subTest(search=search), mock.patch.dict(os.environ, PATH=search), \
                         mock.patch.object(subprocess, "run") as run:
-                    self.comparator._bam_records(self.indexed_bam, {"samtools": "samtools"})
+                    self._bam_records(self.indexed_bam, {"samtools": "samtools"})
                     run.assert_not_called()
 
     def test_bam_validation_requires_a_readable_index_only_when_requested(self):
@@ -461,14 +469,14 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
             bam = Path(tmp) / "example.bam"
             shutil.copyfile(self.indexed_bam, bam)
             self.assertEqual(
-                self.comparator._bam_records(self.indexed_bam, {}),
-                self.comparator._bam_records(bam, {"require_index": False}),
+                self._bam_records(self.indexed_bam, {}),
+                self._bam_records(bam, {"require_index": False}),
             )
             with self.assertRaises(self.comparator.ComparisonError):
-                self.comparator._bam_records(bam, {"require_index": True})
+                self._bam_records(bam, {"require_index": True})
             bam.with_suffix(".bam.bai").write_bytes(b"invalid index")
             with self.assertRaises(self.comparator.ComparisonError):
-                self.comparator._bam_records(bam, {})
+                self._bam_records(bam, {})
 
     def test_bam_validation_rejects_truncated_and_invalid_input_without_index(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -476,15 +484,15 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
             for data in (b"not a BAM", self.indexed_bam.read_bytes()[:-28]):
                 bam.write_bytes(data)
                 with self.subTest(size=len(data)), self.assertRaises(self.comparator.ComparisonError):
-                    self.comparator._bam_records(bam, {"require_index": False})
+                    self._bam_records(bam, {"require_index": False})
 
     def test_bam_validation_rejects_missing_required_tags(self):
         with self.assertRaisesRegex(self.comparator.ComparisonError, "missing tags"):
-            self.comparator._bam_records(self.indexed_bam, {"required_tags": ["CB"]})
+            self._bam_records(self.indexed_bam, {"required_tags": ["CB"]})
 
     def test_rejects_embedded_bam_index(self):
         with self.assertRaisesRegex(self.comparator.ComparisonError, "embedded BAM index"):
-            self.comparator._bam_records(Path("data.bam##idx##external.bam"), {})
+            self._bam_records(self.indexed_bam.with_name("data.bam##idx##external.bam"), {})
 
     def test_link_hash_preserves_raw_target_and_rejects_external_parent(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -494,21 +502,102 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
             (tree / "file").write_text("data")
             link = tree / "link"
             link.symlink_to("./file")
-            self.assertEqual(
-                self.comparator.sha256_path(link), hashlib.sha256(b"./file").hexdigest()
-            )
+            manifest = {
+                "numeric_tolerance": {},
+                "artifacts": [
+                    {"path": "file", "classification": "byte_exact", "sha256": hashlib.sha256(b"data").hexdigest()},
+                    {"path": "link", "classification": "byte_exact", "sha256": hashlib.sha256(b"./file").hexdigest()},
+                ],
+            }
+            self.comparator.compare_tree(tree, tree, manifest)
+            manifest["artifacts"][1]["sha256"] = hashlib.sha256(b"file").hexdigest()
+            with self.assertRaisesRegex(self.comparator.ComparisonError, "checksum"):
+                self.comparator.compare_tree(tree, tree, manifest)
             (tree / "external").symlink_to(root)
             (root / "back").symlink_to(tree / "file")
             with self.assertRaisesRegex(self.comparator.ComparisonError, "escapes"):
-                self.comparator._validate_path(tree, Path("external/back"))
+                self.comparator.compare_tree(tree, tree, manifest)
 
     def test_hash_rejects_linked_parent_even_for_regular_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             (root / "file").write_bytes(b"data")
             (root / "redirect").symlink_to(root)
+            with self.comparator._tree(root) as tree:
+                for name in ("redirect/file", "../file", str(root / "file")):
+                    with self.subTest(name=name), self.assertRaises(self.comparator.ComparisonError):
+                        with tree.open(name):
+                            self.fail("linked or unapproved path reached the reader")
+
+    def test_tree_rejects_ancestor_replacement_after_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "a/b").mkdir(parents=True)
+            (root / "a/b/file").write_text("original")
             with self.assertRaises(self.comparator.ComparisonError):
-                self.comparator.sha256_path(root / "redirect" / "file")
+                with self.comparator._tree(root) as tree:
+                    (root / "a").rename(root / "moved")
+                    (root / "a").symlink_to("moved")
+                    with tree.open("a/b/file"):
+                        self.fail("replaced directory followed")
+
+    def test_bam_index_cannot_point_outside_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "example.bam"
+            shutil.copyfile(self.indexed_bam, path)
+            path.with_suffix(".bam.bai").symlink_to(self.indexed_bam.with_suffix(".bam.bai"))
+            with self.assertRaisesRegex(self.comparator.ComparisonError, "symlink"):
+                self._bam_records(path, {"require_index": True})
+
+    def test_comparison_accepts_internal_bai_alias_and_csi(self):
+        import pysam
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            path = tree / "reads.bam"
+            shutil.copyfile(self.indexed_bam, path)
+            expected = self._bam_records(self.indexed_bam, {})
+            shutil.copyfile(self.indexed_bam.with_suffix(".bam.bai"), tree / "pinned.bai")
+            alias = path.with_suffix(".bai")
+            alias.symlink_to("./pinned.bai")
+            self.assertEqual(self._bam_records(path, {}), expected)
+            alias.unlink()
+            pysam.index("-c", str(path))
+            self.assertEqual(self._bam_records(path, {}), expected)
+
+    def test_intentionally_absent_directory_and_linked_parent_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "exists").mkdir()
+            (root / "alias").symlink_to("exists")
+            with self.comparator._tree(root) as tree:
+                for path in ("exists", "alias", "alias/child"):
+                    with self.subTest(path=path), self.assertRaisesRegex(self.comparator.ComparisonError, "absent"):
+                        tree.check_absent(Path(path))
+                tree.check_absent(Path("missing/child"))
+
+    def test_comparison_uses_verified_snapshot_when_source_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            expected, actual = Path(tmp) / "expected", Path(tmp) / "actual"
+            expected.mkdir()
+            actual.mkdir()
+            original = b"verified\n"
+            (expected / "value.tsv").write_bytes(original)
+            (actual / "value.tsv").write_bytes(b"changed\n")
+            manifest = {
+                "numeric_tolerance": {},
+                "artifacts": [{"path": "value.tsv", "classification": "parsed_exact",
+                               "sha256": hashlib.sha256(original).hexdigest()}],
+            }
+            verify = self.comparator._verify_digest
+
+            def replace_after_check(*args):
+                verify(*args)
+                (expected / "value.tsv").write_bytes(b"changed\n")
+
+            with mock.patch.object(self.comparator, "_verify_digest", side_effect=replace_after_check):
+                with self.assertRaisesRegex(self.comparator.ComparisonError, "parsed content differs"):
+                    self.comparator.compare_tree(expected, actual, manifest)
 
     def test_rejects_traversal_and_escaping_symlink(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -535,9 +624,7 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
             (expected / "link").symlink_to(outside)
             (actual / "link").symlink_to(outside)
             manifest["artifacts"][0]["path"] = "link"
-            manifest["artifacts"][0]["sha256"] = self.comparator.sha256_path(
-                expected / "link"
-            )
+            manifest["artifacts"][0]["sha256"] = hashlib.sha256(os.fsencode(outside)).hexdigest()
             with self.assertRaisesRegex(self.comparator.ComparisonError, "symlink"):
                 self.comparator.compare_tree(expected, actual, manifest)
 
@@ -560,7 +647,7 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
                     {
                         "path": "metrics.tsv",
                         "classification": "numeric_tolerance",
-                        "sha256": self.comparator.sha256_path(expected / "metrics.tsv"),
+                        "sha256": hashlib.sha256(b"metric\tvalue\nscore\t1.0\n").hexdigest(),
                     }
                 ],
             }
@@ -594,9 +681,7 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
                         "oracle_path": "report.html.gz",
                         "classification": "canonicalized_html_log",
                         "canonicalize": [],
-                        "sha256": self.comparator.sha256_path(
-                            expected / "report.html.gz"
-                        ),
+                        "sha256": hashlib.sha256((expected / "report.html.gz").read_bytes()).hexdigest(),
                     }
                 ],
             }
@@ -618,14 +703,12 @@ class WorkflowComparatorSecurityTests(unittest.TestCase):
                     {
                         "path": "data/value.txt",
                         "classification": "parsed_exact",
-                        "sha256": self.comparator.sha256_path(
-                            expected / "data" / "value.txt"
-                        ),
+                        "sha256": hashlib.sha256(b"value\n").hexdigest(),
                     },
                     {
                         "path": "link",
                         "classification": "byte_exact",
-                        "sha256": self.comparator.sha256_path(expected / "link"),
+                        "sha256": hashlib.sha256(b"data/value.txt").hexdigest(),
                     },
                 ],
             }

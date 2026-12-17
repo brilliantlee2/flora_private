@@ -16,6 +16,7 @@ import tempfile
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pandas as pd
 
@@ -215,6 +216,23 @@ def html_table(rows, headers=("Metric", "Value"), class_name="report-table"):
     return f"<table class=\"{class_name}\"><thead><tr>{header_html}</tr></thead><tbody>{''.join(body)}</tbody></table>"
 
 
+def report_repository():
+    """Use the same Cargo package metadata in source and embedded reports."""
+    if Path(__file__).suffix == ".pyc":
+        repository = (SCRIPT_DIR / "report_repository.txt").read_text(encoding="utf-8")
+    else:
+        import tomllib
+
+        with (SCRIPT_DIR.parent / "Cargo.toml").open("rb") as manifest:
+            repository = tomllib.load(manifest)["package"]["repository"]
+    url = urlsplit(repository)
+    if (url.scheme != "https" or url.netloc != "github.com" or url.query or url.fragment
+            or not re.fullmatch(r"/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", url.path)
+            or url.geturl() != repository):
+        raise ValueError("Invalid project repository URL")
+    return repository
+
+
 def load_report_template():
     text = REPORT_TEMPLATE_PATH.read_text(encoding="utf-8", errors="ignore")
 
@@ -246,7 +264,7 @@ def load_report_template():
     missing = [marker for marker in required_markers if marker not in text]
     if missing:
         raise ValueError("report template is missing: " + ", ".join(missing))
-    return text
+    return text.replace("__PROJECT_REPOSITORY__", html.escape(report_repository(), quote=True))
 
 
 def embedded_plotly_loader():

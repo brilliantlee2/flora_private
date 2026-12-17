@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap as HashMap;
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Cluster UMIs per gene+cell and write UB-tagged BAM")]
-struct Cli {
+pub struct Cli {
     bam: PathBuf,
 
     #[arg(long = "output", default_value = "tagged.sorted.bam")]
@@ -46,7 +46,10 @@ struct ReadState {
 }
 
 pub fn main() -> Result<()> {
-    let cli = Cli::parse();
+    run(Cli::parse())
+}
+
+pub fn run(cli: Cli) -> Result<()> {
     let threads = bounded_hts_threads(cli.threads);
     let cluster_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)

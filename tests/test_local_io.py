@@ -4,12 +4,13 @@ import contextlib
 import gzip
 import io
 import os
+import stat
 import tempfile
 import unittest
 import warnings
 from pathlib import Path
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from defusedxml.common import DTDForbidden
 
@@ -39,7 +40,7 @@ class LocalIOTests(unittest.TestCase):
                      "data.bam##idx##other", "abc\x00def", "abc\ndef"):
             with self.subTest(path=text), patch.object(build_report.pd, "read_csv") as reader:
                 for read in (build_report.read_tsv, prepare_read_tags.read_table,
-                             flora_io.output_path):
+                             flora_io.output_path, generate_knee_plots.read_whitelist):
                     with self.assertRaises(ValueError):
                         read(text)
                 reader.assert_not_called()
@@ -364,6 +365,65 @@ class LocalIOTests(unittest.TestCase):
                 cluster_umis_allbam.merge_contig_bams(["contig.bam"], output)
         self.assertFalse(Path(merge.call_args.args[1]).parent.exists())
         self.assertEqual(neighbour.read_bytes(), b"previous")
+
+    def test_workbook_barcodes_read_shared_strings_and_regular_cells(self):
+        workbook = self.root / "barcodes.xlsx"
+        namespace = flora_io.SPREADSHEET_NS
+        with ZipFile(workbook, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("xl/sharedStrings.xml",
+                             f'<sst xmlns="{namespace}"><si><t>序列</t></si><si><t>ACGTACGTAC</t></si></sst>')
+            archive.writestr("xl/worksheets/sheet1.xml",
+                             f'<worksheet xmlns="{namespace}"><sheetData>'
+                             '<row><c r="A1" t="s"><v>0</v></c></row>'
+                             '<row><c r="A2" t="s"><v>1</v></c></row>'
+                             '<row><c r="A3"><v>TTGCATGCAT</v></c></row>'
+                             '</sheetData></worksheet>')
+        self.assertEqual(generate_26bp_whitelists.read_10bp_barcodes(workbook),
+                         ["ACGTACGTAC", "TTGCATGCAT"])
+
+    def test_knee_whitelist_preserves_plain_gzip_and_nested_zip_results(self):
+        data = b" ACGTAA\r\n\nNcat\r\nACGTAA\n"
+        plain, gz, archive = (self.root / name for name in ("codes.txt", "codes.gz", "codes.zip"))
+        plain.write_bytes(data)
+        gz.write_bytes(gzip.compress(data))
+        with ZipFile(archive, "w", compression=ZIP_DEFLATED) as zf:
+            zf.writestr("./子目录 with spaces/list.txt", data)
+        for path in (plain, gz, archive):
+            with self.subTest(path=path):
+                self.assertEqual(generate_knee_plots.read_whitelist(path, False), {"ACGTAA", "Ncat"})
+                self.assertEqual(generate_knee_plots.read_whitelist(path), {"TTACGT", "atgN"})
+        self.assertEqual(set(self.root.iterdir()), {plain, gz, archive})
+
+    def test_knee_zip_requires_exactly_one_regular_member_before_reading(self):
+        archive = self.root / "codes.zip"
+        link = ZipInfo("alias.txt")
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        fifo = ZipInfo("fifo.txt")
+        fifo.create_system = 3
+        fifo.external_attr = (stat.S_IFIFO | 0o600) << 16
+        directory = ZipInfo("directory")
+        directory.create_system = 0
+        directory.external_attr = 0x10
+        for members in ((), ("first", "second"), ("a/",), (directory,), (link,), (fifo,),
+                        ("/absolute",), ("a/../list",), ("a\\list",), ("C:/list",),
+                        ("a/list:other",), ("a/b\nlist",), ("folder/.",)):
+            with self.subTest(members=members):
+                with ZipFile(archive, "w") as zf:
+                    for member in members:
+                        zf.writestr(member, b"ACGT\n")
+                with patch.object(ZipFile, "open", side_effect=AssertionError("unexpected read")):
+                    with self.assertRaises(ValueError):
+                        generate_knee_plots.read_whitelist(archive)
+
+    def test_knee_zip_rejects_truncated_member_names(self):
+        archive = self.root / "codes.zip"
+        with ZipFile(archive, "w") as zf:
+            zf.writestr("list.txt", b"ACGT\n")
+        # ZipInfo.filename silently drops everything after a NUL in the header.
+        archive.write_bytes(archive.read_bytes().replace(b"list.txt", b"list\x00txt"))
+        with self.assertRaises(ValueError):
+            generate_knee_plots.read_whitelist(archive)
 
     def test_reject_unsafe_archive_names_and_xml_declarations(self):
         archive = self.root / "codes.zip"

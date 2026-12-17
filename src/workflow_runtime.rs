@@ -56,6 +56,10 @@ const PYTHON_ASSETS: &[(&str, &[u8])] = &[
 
 const STATIC_ASSETS: &[(&str, &[u8])] = &[
     (
+        "report_repository.txt",
+        env!("CARGO_PKG_REPOSITORY").as_bytes(),
+    ),
+    (
         "report_template.html",
         include_bytes!("../scripts/report_template.html"),
     ),

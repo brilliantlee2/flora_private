@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -9,6 +10,10 @@ from defusedxml import ElementTree
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = PROJECT_ROOT / "scripts" / "metrics_summary.py"
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts.flora_io import SPREADSHEET_NS
 
 
 def load_module():
@@ -19,7 +24,7 @@ def load_module():
 
 
 def workbook_rows(path):
-    namespace = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    namespace = {"x": SPREADSHEET_NS}
     with zipfile.ZipFile(path) as archive:
         required = {
             "[Content_Types].xml",

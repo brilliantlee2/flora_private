@@ -14,7 +14,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
     version,
     about = "Extract read_id, gene, barcode, and UMI table from tagged BAM"
 )]
-struct Cli {
+pub struct Cli {
     bam: PathBuf,
 
     #[arg(long = "output", default_value = "cell_umi_gene.tsv")]
@@ -28,7 +28,10 @@ struct Cli {
 }
 
 pub fn main() -> Result<()> {
-    let cli = Cli::parse();
+    run(Cli::parse())
+}
+
+pub fn run(cli: Cli) -> Result<()> {
     let mut bam =
         bam::Reader::from_path(&cli.bam).with_context(|| format!("open {}", cli.bam.display()))?;
     let mut writer = BufWriter::new(

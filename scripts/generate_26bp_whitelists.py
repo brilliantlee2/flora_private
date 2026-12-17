@@ -12,7 +12,7 @@ else:
     from scripts import flora_io
 
 
-SHEET_NS = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+SHEET_NS = {"x": flora_io.SPREADSHEET_NS}
 VALID_BC_RE = re.compile(r"^[ACGT]{10}$")
 
 
@@ -73,7 +73,7 @@ def _xlsx_shared_strings(zf):
 
 
 def read_xlsx_barcodes(path, sequence_column_name="序列"):
-    with ZipFile(flora_io.input_path(path)) as zf:
+    with flora_io.open_input(path) as source, ZipFile(source) as zf:
         shared_strings = _xlsx_shared_strings(zf)
         sheet_name = "xl/worksheets/sheet1.xml"
         root = _xlsx_xml(zf, sheet_name)

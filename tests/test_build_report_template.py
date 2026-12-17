@@ -618,6 +618,18 @@ class ReportTemplateContractTests(unittest.TestCase):
         for marker in ["Barnyard QC", 'id="barnyard-umi"', '"barnyard":', "payload.barnyard", 'plotIf("barnyard-umi"']:
             self.assertNotIn(marker, rendered)
 
+    def test_report_links_use_verified_project_metadata(self):
+        import tomllib
+
+        repository = tomllib.loads((PROJECT_ROOT / "Cargo.toml").read_text())["package"]["repository"]
+        rendered = self.build_report.load_report_template()
+        self.assertNotIn("__PROJECT_REPOSITORY__", rendered)
+        self.assertEqual(rendered.count(f'href="{repository}"'), 2)
+        self.assertEqual(self.build_report.report_repository(), repository)
+        with patch("tomllib.load", return_value={"package": {"repository": "javascript:bad"}}):
+            with self.assertRaisesRegex(ValueError, "repository"):
+                self.build_report.load_report_template()
+
     def test_template_is_rna_only_new_report_shell(self):
         template = TEMPLATE_PATH.read_text(encoding="utf-8")
 

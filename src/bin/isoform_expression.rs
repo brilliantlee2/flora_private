@@ -13,7 +13,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
     version,
     about = "Build isoform expression matrix from tagged BAM and transcript assignments"
 )]
-struct Cli {
+pub struct Cli {
     bam: PathBuf,
     transcripts: PathBuf,
 
@@ -28,7 +28,10 @@ struct Cli {
 }
 
 pub fn main() -> Result<()> {
-    let cli = Cli::parse();
+    run(Cli::parse())
+}
+
+pub fn run(cli: Cli) -> Result<()> {
     let read_to_tx = load_transcript_assignments(&cli.transcripts)?;
     let mut bam =
         bam::Reader::from_path(&cli.bam).with_context(|| format!("open {}", cli.bam.display()))?;

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import argparse
+from contextlib import ExitStack
 import csv
 import gzip
 import io
+import stat
 import zipfile
 
 import matplotlib
@@ -23,28 +25,42 @@ def revcomp(seq):
     return seq.strip().translate(_RC)[::-1]
 
 
+def _whitelist_member(archive):
+    entries = archive.infolist()
+    if len(entries) != 1:
+        raise ValueError("Expected one file inside the whitelist ZIP")
+    member = entries[0]
+    # Validate the original name. ZipInfo can truncate a name at a NUL.
+    name = member.orig_filename
+    parts = name.split("/")
+    if (name != member.filename or name.startswith("/") or ":" in name
+            or parts[-1] in ("", ".")):
+        raise ValueError("Expected a relative whitelist file in ZIP")
+    for part in parts:
+        if part not in ("", "."):  # Accept ./ and nested directory prefixes.
+            flora_io.filename(part)
+
+    # Some ZIP producers only set permission bits. Reject explicit Unix
+    # links, devices and other special entries, and the DOS directory bit.
+    unix_type = stat.S_IFMT(member.external_attr >> 16) if member.create_system == 3 else 0
+    if member.external_attr & 0x10 or unix_type not in (0, stat.S_IFREG):
+        raise ValueError("Expected a regular whitelist file in ZIP")
+    return member
+
+
 def read_whitelist(path, reverse_complement=True):
-    values = []
     path = flora_io.local_path(path)
-    if path.suffix == ".zip":
-        with flora_io.open_input(path) as source, zipfile.ZipFile(source) as zf:
-            if len(zf.namelist()) != 1:
-                raise ValueError(f"Expected one file inside {path}")
-            member = zf.infolist()[0]
-            if (member.is_dir() or member.filename.startswith("/")
-                    or "\\" in member.filename or ".." in member.filename.split("/")):
-                raise ValueError("Expected a relative whitelist file in ZIP")
-            with io.TextIOWrapper(zf.open(member), encoding="utf-8") as handle:
-                values = [line.strip() for line in handle if line.strip()]
-    elif path.suffix == ".gz":
-        with flora_io.open_input(path) as source, gzip.open(source, "rt", encoding="utf-8") as handle:
-            values = [line.strip() for line in handle if line.strip()]
-    else:
-        with flora_io.open_input(path, "r", encoding="utf-8") as handle:
-            values = [line.strip() for line in handle if line.strip()]
-    if reverse_complement:
-        values = [revcomp(value) for value in values]
-    return set(values)
+    with ExitStack() as stack:
+        stream = stack.enter_context(flora_io.open_input(path))
+        if path.suffix == ".zip":
+            archive = stack.enter_context(zipfile.ZipFile(stream))
+            # Read by validated ZipInfo, never extract by member name.
+            stream = stack.enter_context(archive.open(_whitelist_member(archive)))
+        elif path.suffix == ".gz":
+            stream = stack.enter_context(gzip.GzipFile(fileobj=stream, mode="rb"))
+        lines = stack.enter_context(io.TextIOWrapper(stream, encoding="utf-8"))
+        return {revcomp(value) if reverse_complement else value
+                for value in map(str.strip, lines) if value}
 
 
 def read_counts(path):

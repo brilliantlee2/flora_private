@@ -9,8 +9,11 @@ import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+if __name__ in ("__main__", "__mp_main__") and not __package__:
+    from flora_io import SPREADSHEET_NS as SHEET_NS
+else:
+    from scripts.flora_io import SPREADSHEET_NS as SHEET_NS
 
-SHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 DOC_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 
