@@ -342,7 +342,10 @@ def timed_run(command):
 
 
 def open_text(path):
-    return gzip.open(path, "rt") if str(path).endswith(".gz") else open(path)
+    # A workflow may stage a compressed annotation under a fixed genes.gtf name.
+    with open(path, "rb") as source:
+        compressed = source.read(2) == b"\x1f\x8b"
+    return gzip.open(path, "rt") if compressed else open(path)
 
 
 def attributes(text):
@@ -643,15 +646,11 @@ def write_tagged_assignments(db, tagged_bam, output_bam, gene_tsv, transcript_ts
     return dict(stats)
 
 
-def run(args):
-    import pysam
-
+def tool_versions(args):
     selected_stringtie = stringtie_executable(getattr(args, "stringtie_bin", None))
     for name in ("minimap2", "samtools", selected_stringtie, "gffread", "gffcompare"):
         if shutil.which(name) is None:
             raise RuntimeError(f"Missing required tool: {name}; update the Flora conda environment")
-    out = args.output_dir.resolve()
-    out.mkdir(parents=True, exist_ok=True)
     versions = {"behavior_reference": REFERENCE_VERSION, "reference_commit": REFERENCE_COMMIT,
                 "reference_container": REFERENCE_CONTAINER, "reference_withdrawn": REFERENCE_WITHDRAWN}
     for name, flag in [("minimap2", "--version"), ("samtools", "--version"),
@@ -663,11 +662,70 @@ def run(args):
     versions["stringtie_executable"] = str(stringtie_path)
     versions["stringtie_sha256"] = hashlib.sha256(stringtie_path.read_bytes()).hexdigest()
     versions["stringtie_input_lookup_requested"] = os.environ.get("STRINGTIE_INPUT_LOOKUP", "default")
-    (out / "tool_versions.json").write_text(json.dumps(versions, indent=2) + "\n")
     if versions["stringtie"] != "2.2.2":
         raise RuntimeError("The ONT 3.3.0 comparison backend requires StringTie 2.2.2; update the pinned Flora conda environment")
     log("ONT 3.3.0 was withdrawn upstream; using the recorded historical source commit for comparison")
     log(f"Behavior reference: {REFERENCE_VERSION}; {json.dumps(versions)}")
+    return versions
+
+
+def indexed_genome(path, root):
+    if Path(str(path) + ".fai").is_file():
+        # A workflow may have staged the FASTA and index as separate symlinks.
+        return path.absolute()
+    genome = path.resolve()
+    if Path(str(genome) + ".fai").is_file():
+        return genome
+    linked = root / "reference.fa"
+    linked.symlink_to(genome)
+    timed_run(["samtools", "faidx", str(linked)])
+    return linked
+
+
+def chromosome_work(args, root):
+    import pysam
+
+    annotations = split_annotation(args.gtf, root)
+    if not reference_transcripts(args.gtf):
+        raise ValueError("ONT feature assignment requires reference transcript/mRNA records with transcript_id and gene_name or gene_id in the GTF")
+    with pysam.AlignmentFile(args.bam, "rb") as bam:
+        mapped = {s.contig for s in bam.get_index_statistics() if s.mapped}
+    # Keep the original GTF ordinal, including gaps for contigs without reads.
+    return [(n, chrom, path) for n, (chrom, path) in enumerate(annotations.items()) if chrom in mapped]
+
+
+@contextmanager
+def transcriptome_outputs(out, sample):
+    with gzip.open(out / f"{sample}.transcriptome.fa.gz", "wt") as fa_out, \
+            gzip.open(out / f"{sample}.transcriptome.gtf.gz", "wt") as gtf_out:
+        yield fa_out, gtf_out
+
+
+def append_transcriptome(directory, outputs):
+    for name, dest in zip(("transcriptome.fa", "gffcompare.annotated.gtf"), outputs):
+        source = directory / name
+        if source.exists():
+            with source.open() as handle:
+                shutil.copyfileobj(handle, dest)
+
+
+def finish_assignments(args, root, out, db, feature_paths):
+    read_tags = getattr(args, "read_tags", None)
+    source_bam = args.bam if read_tags is not None else args.tagged_bam
+    tag_index = (open_read_tag_index(read_tags, root / "read_tags.sqlite")
+                 if read_tags is not None else nullcontext())
+    with ChromosomeFeatureLookup(feature_paths) as feature_lookup, tag_index as read_tag_db:
+        stats = write_tagged_assignments(db, source_bam, args.output_bam, args.gene_assigns,
+                                         args.transcript_assigns, args.mapq, args.threads,
+                                         feature_lookup=feature_lookup, read_tag_db=read_tag_db)
+    (out / "assignment_summary.json").write_text(json.dumps(stats, indent=2) + "\n")
+
+
+def run(args):
+    out = args.output_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    versions = tool_versions(args)
+    (out / "tool_versions.json").write_text(json.dumps(versions, indent=2) + "\n")
     jobs, worker_threads = execution_layout(args.threads, getattr(args, "jobs", 1))
     scratch_parent = Path(getattr(args, "temp_dir", None) or out / ".flora-scratch").resolve()
     scratch_parent.mkdir(parents=True, exist_ok=True)
@@ -676,13 +734,7 @@ def run(args):
         root = Path(temp)
         log(f"Scratch directory: {root}; disposable databases are not resumable")
         log_disk_space("Scratch free space", root)
-        genome = args.genome.resolve()
-        if not Path(str(genome) + ".fai").exists():
-            # Each invocation gets its own link/index, including reruns with a new reference.
-            linked_genome = root / "reference.fa"
-            linked_genome.symlink_to(genome)
-            timed_run(["samtools", "faidx", str(linked_genome)])
-            genome = linked_genome
+        genome = indexed_genome(args.genome, root)
         saved_run = out / "intermediates" / root.name
         if args.save_intermediate:
             saved_run.mkdir(parents=True)
@@ -691,26 +743,12 @@ def run(args):
             feature_root = root / "feature_index"
             feature_root.mkdir()
             feature_paths = {}
-            annotations = split_annotation(args.gtf, root)
-            if not reference_transcripts(args.gtf):
-                raise ValueError("ONT feature assignment requires reference transcript/mRNA records with transcript_id and gene_name or gene_id in the GTF")
-            with pysam.AlignmentFile(args.bam, "rb") as bam:
-                mapped = {s.contig for s in bam.get_index_statistics() if s.mapped}
-            transcriptome_fa = out / f"{args.sample}.transcriptome.fa.gz"
-            transcriptome_gtf = out / f"{args.sample}.transcriptome.gtf.gz"
-            work = [(n, chrom, gtf) for n, (chrom, gtf) in enumerate(annotations.items()) if chrom in mapped]
+            work = chromosome_work(args, root)
             def worker(item):
                 return process_chromosome(item, args, root, genome, worker_threads)
-            with gzip.open(transcriptome_fa, "wt") as fa_out, gzip.open(transcriptome_gtf, "wt") as gtf_out:
+            with transcriptome_outputs(out, args.sample) as outputs:
                 for directory, chrom, gtf in ordered_parallel_map(worker, work, jobs):
-                    fasta = directory / "transcriptome.fa"
-                    annotated = directory / "gffcompare.annotated.gtf"
-                    if fasta.exists():
-                        with fasta.open() as handle:
-                            shutil.copyfileobj(handle, fa_out)
-                    if annotated.exists():
-                        with annotated.open() as handle:
-                            shutil.copyfileobj(handle, gtf_out)
+                    append_transcriptome(directory, outputs)
                     phase = time.monotonic()
                     feature_paths[chrom] = feature_root / f"{directory.name}.sqlite"
                     (directory / "features.sqlite").rename(feature_paths[chrom])
@@ -720,15 +758,7 @@ def run(args):
                         shutil.move(str(directory), str(saved_run / directory.name))
                     else:
                         shutil.rmtree(directory)
-            read_tags = getattr(args, "read_tags", None)
-            source_bam = args.bam if read_tags is not None else args.tagged_bam
-            tag_index = (open_read_tag_index(read_tags, root / "read_tags.sqlite")
-                         if read_tags is not None else nullcontext())
-            with ChromosomeFeatureLookup(feature_paths) as feature_lookup, tag_index as read_tag_db:
-                stats = write_tagged_assignments(db, source_bam, args.output_bam, args.gene_assigns,
-                                                 args.transcript_assigns, args.mapq, args.threads,
-                                                 feature_lookup=feature_lookup, read_tag_db=read_tag_db)
-            (out / "assignment_summary.json").write_text(json.dumps(stats, indent=2) + "\n")
+            finish_assignments(args, root, out, db, feature_paths)
         except (OSError, sqlite3.DatabaseError, subprocess.CalledProcessError):
             log_disk_space("Scratch free space at failure", root)
             log_disk_space("Output free space at failure", out)
@@ -738,25 +768,229 @@ def run(args):
             db.close()
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    for name in ("bam", "genome", "gtf", "output-dir", "output-bam", "gene-assigns", "transcript-assigns"):
+@contextmanager
+def staged_directory(destination):
+    """Publish a completed task directory in one rename, never append to old shards."""
+    if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
+        raise FileExistsError(f"Task output is not empty: {destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".ont-stage-", dir=destination.parent) as temp:
+        result = Path(temp) / "result"
+        result.mkdir()
+        yield result
+        result.rename(destination)
+
+
+@contextmanager
+def task_scratch(args):
+    parent = args.temp_dir or args.output_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ont-work-", dir=parent) as temp:
+        try:
+            yield Path(temp)
+        except (OSError, sqlite3.DatabaseError, subprocess.CalledProcessError):
+            log_disk_space("Scratch free space at failure", temp)
+            log_disk_space("Output free space at failure", args.output_dir.parent)
+            raise
+
+
+def file_digest(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def prepare(args):
+    import pysam
+
+    with staged_directory(args.output_dir) as plan:
+        work = chromosome_work(args, plan)
+        manifest = {
+            "version": 1, "bam_bytes": args.bam.stat().st_size, "gtf_sha256": file_digest(args.gtf),
+            "chromosomes": [{"number": number, "chrom": chrom} for number, chrom, _ in work],
+            "annotation_sha256": {gtf.name: file_digest(gtf) for _, _, gtf in work},
+        }
+        # Check the small BAM index across tasks without repeatedly scanning the BAM.
+        bai = Path(str(args.bam) + ".bai")
+        if bai.is_file():
+            manifest["bai_sha256"] = file_digest(bai)
+        if args.genome is not None:
+            # Index once under the staged plan. Never write beside a shared FASTA.
+            link = plan / "reference.fa"
+            link.symlink_to(args.genome.resolve(strict=True))
+            pysam.faidx(str(link))
+            link.unlink()
+            manifest["genome_bytes"] = args.genome.stat().st_size
+            manifest["fai_sha256"] = file_digest(plan / "reference.fa.fai")
+        (plan / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def load_plan(args):
+    path = args.plan / "manifest.json"
+    plan = json.loads(path.read_text())
+    if plan["version"] != 1 or plan["bam_bytes"] != args.bam.stat().st_size:
+        raise ValueError("Plan version or alignment size mismatch")
+    if "bai_sha256" in plan and file_digest(Path(str(args.bam) + ".bai")) != plan["bai_sha256"]:
+        raise ValueError("Plan BAM index mismatch")
+    if getattr(args, "gtf", None) and plan["gtf_sha256"] != file_digest(args.gtf):
+        raise ValueError("Plan GTF mismatch")
+    if "genome_bytes" in plan:
+        if (plan["genome_bytes"] != args.genome.stat().st_size or
+                plan["fai_sha256"] != file_digest(args.plan / "reference.fa.fai")):
+            raise ValueError("Plan genome or index mismatch")
+    work = {}
+    seen = set()
+    previous = -1
+    for entry in plan["chromosomes"]:
+        number, chrom = entry["number"], entry["chrom"]
+        if type(number) is not int or number <= previous or not chrom or chrom in seen:
+            raise ValueError("Invalid chromosome order or duplicate entry in plan")
+        work[number] = chrom
+        seen.add(chrom)
+        previous = number
+    if getattr(args, "number", None) in work:
+        gtf = args.plan / f"chrom_{args.number:05d}.gtf"
+        if file_digest(gtf) != plan["annotation_sha256"][gtf.name]:
+            raise ValueError(f"Chromosome GTF mismatch: {gtf}")
+    # Task paths may change across workers. Bind shards to the plan and tool identities.
+    versions = tool_versions(args)
+    signature = {
+        "plan_sha256": file_digest(path), "mapq": args.mapq, "stringtie_opts": args.stringtie_opts,
+        "tools": {k: v for k, v in versions.items() if k != "stringtie_executable"},
+    }
+    return work, signature, versions
+
+
+def export_features(directory, out, chrom):
+    # Never pass a disposable, synchronous=OFF database to another task.
+    uri = (directory / "features.sqlite").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db, \
+            gzip.open(out / "features.tsv.gz", "wt", compresslevel=1, newline="") as handle:
+        rows = db.execute("SELECT read_id, gene, transcript, reason FROM features "
+                          "WHERE chrom = ? ORDER BY read_id", (chrom,))
+        csv.writer(handle, delimiter="\t", lineterminator="\n").writerows(rows)
+
+
+SHARD_FILES = ("features.tsv.gz", "transcriptome.fa", "gffcompare.annotated.gtf")
+
+
+def chromosome(args):
+    work, signature, _ = load_plan(args)
+    if args.number not in work:
+        raise ValueError(f"Unscheduled chromosome number: {args.number}")
+    chrom = work[args.number]
+    gtf = args.plan / f"chrom_{args.number:05d}.gtf"
+    with staged_directory(args.output_dir) as out, task_scratch(args) as root:
+        index = args.plan / "reference.fa.fai"
+        if index.is_file():
+            genome = root / "reference.fa"
+            genome.symlink_to(args.genome.resolve(strict=True))
+            (root / "reference.fa.fai").symlink_to(index.resolve())
+        else:
+            genome = indexed_genome(args.genome, root)
+        directory, _, _ = process_chromosome((args.number, chrom, gtf), args, root, genome, args.threads)
+        export_features(directory, out, chrom)
+        for name in SHARD_FILES[1:]:
+            source = directory / name
+            if source.is_file():
+                shutil.copyfile(source, out / name)
+            else:
+                # A chromosome with no assembled transcripts contributes empty files.
+                (out / name).touch()
+        if args.save_intermediate:
+            (directory / "features.sqlite").unlink()
+            shutil.copyfile(gtf, directory / "reference.gtf")
+            shutil.move(str(directory), str(out / "intermediates"))
+        metadata = {"signature": signature, "number": args.number, "chrom": chrom,
+                    "files": {name: file_digest(out / name) for name in SHARD_FILES}}
+        (out / "complete.json").write_text(json.dumps(metadata, indent=2) + "\n")
+
+
+def import_shard(shard, number, chrom, signature, database):
+    metadata = json.loads((shard / "complete.json").read_text())
+    if (metadata["signature"], metadata["number"], metadata["chrom"]) != (signature, number, chrom):
+        raise ValueError(f"Chromosome or parameter mismatch in {shard}")
+    for name in SHARD_FILES:
+        if file_digest(shard / name) != metadata["files"][name]:
+            raise ValueError(f"Checksum mismatch for {shard / name}")
+    # Restore sorted rows into a local, bounded-memory index for the existing BAM lookup.
+    with closing(open_scratch_database(database)) as db, gzip.open(shard / "features.tsv.gz", "rt", newline="") as handle:
+        rows = csv.reader(handle, delimiter="\t", strict=True)
+        db.executemany("INSERT INTO features VALUES (?,?,?,?,?)", ((chrom, *row) for row in rows))
+        db.commit()
+
+
+def gather(args):
+    import pysam
+
+    work, signature, versions = load_plan(args)
+    expected = {f"shard_{n:05d}" for n in work}
+    actual = {path.name for path in args.shards.iterdir() if path.name.startswith("shard_")}
+    if expected != actual:
+        raise ValueError(f"Missing shards: {sorted(expected - actual)}; unexpected shards: {sorted(actual - expected)}")
+    with staged_directory(args.output_dir) as out, task_scratch(args) as root:
+        (out / "tool_versions.json").write_text(json.dumps(versions, indent=2) + "\n")
+        feature_paths = {}
+        with transcriptome_outputs(out, args.sample) as outputs:
+            for number, chrom in work.items():
+                shard = args.shards / f"shard_{number:05d}"
+                database = root / f"chrom_{number:05d}.sqlite"
+                import_shard(shard, number, chrom, signature, database)
+                feature_paths[chrom] = database
+                append_transcriptome(shard, outputs)
+                if args.save_intermediate:
+                    shutil.copytree(shard / "intermediates", out / "intermediates" / f"chrom_{number:05d}")
+        # Write outside the result paths until all primary IDs have been checked globally.
+        staged = argparse.Namespace(**vars(args))
+        staged.output_bam = out.parent / "tagged.bam"
+        staged.gene_assigns = out.parent / "genes.tsv"
+        staged.transcript_assigns = out.parent / "transcripts.tsv"
+        with closing(open_scratch_database(root / "assignments.sqlite")) as db:
+            finish_assignments(staged, root, out, db, feature_paths)
+        with pysam.AlignmentFile(staged.output_bam, "rb") as bam:
+            bam.check_index()
+        for field in ("output_bam", "gene_assigns", "transcript_assigns"):
+            shutil.move(str(getattr(staged, field)), str(getattr(args, field)))
+        shutil.move(str(staged.output_bam) + ".bai", str(args.output_bam) + ".bai")
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    stages = {"prepare": prepare, "chromosome": chromosome, "gather": gather}
+    stage = stages[argv.pop(0)] if argv and argv[0] in stages else run
+    p = argparse.ArgumentParser(description=__doc__,
+                                epilog="Use prepare, chromosome or gather as the first argument for sharded execution.")
+    paths = ["bam", "output-dir"]
+    if stage is not chromosome:
+        paths.append("gtf")
+    if stage in (chromosome, gather):
+        paths.append("plan")
+    if stage is chromosome:
+        p.add_argument("--number", required=True, type=int)
+    if stage is gather:
+        paths.append("shards")
+    if stage in (run, gather):
+        paths.extend(["output-bam", "gene-assigns", "transcript-assigns"])
+        source = p.add_mutually_exclusive_group(required=True)
+        source.add_argument("--tagged-bam", type=Path, help="Existing CB/UR-tagged BAM")
+        source.add_argument("--read-tags", type=Path, help="Index the read tags TSV in scratch and tag the input BAM inline")
+        p.add_argument("--sample", required=True)
+        p.add_argument("--jobs", type=int, default=1, help="Concurrent chromosome jobs in standalone mode")
+    for name in paths:
         p.add_argument(f"--{name}", required=True, type=Path)
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--tagged-bam", type=Path, help="Existing CB/UR-tagged BAM")
-    source.add_argument("--read-tags", type=Path, help="Index the read tags TSV in scratch and tag the input BAM inline")
-    p.add_argument("--sample", required=True)
+    if stage is prepare:
+        p.add_argument("--genome", type=Path, help="Build a private FASTA index shared by all shards")
+        return prepare(p.parse_args(argv))
+    p.add_argument("--genome", required=True, type=Path)
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--mapq", type=int, default=30)
     p.add_argument("--stringtie-opts", default="-c 2")
     p.add_argument("--stringtie-bin", type=Path, help="Explicit isolated StringTie 2.2.2 executable; otherwise use PATH")
     p.add_argument("--save-intermediate", action="store_true")
-    p.add_argument("--temp-dir", type=Path, help="Scratch parent; defaults to <output-dir>/.flora-scratch")
-    p.add_argument("--jobs", type=int, default=1, help="Concurrent chromosome jobs sharing --threads; default: 1")
-    args = p.parse_args()
-    if args.threads < 1 or args.jobs < 1 or not 0 <= args.mapq <= 255:
+    p.add_argument("--temp-dir", type=Path, help="Scratch parent directory")
+    args = p.parse_args(argv)
+    if args.threads < 1 or getattr(args, "jobs", 1) < 1 or not 0 <= args.mapq <= 255:
         p.error("threads/jobs must be positive and MAPQ must be between 0 and 255")
-    run(args)
+    stage(args)
 
 
 if __name__ == "__main__":

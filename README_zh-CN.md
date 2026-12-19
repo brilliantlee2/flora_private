@@ -6,6 +6,9 @@
 本仓库保存 Flora 私有源码、测试和打包工具，必须保持 private。
 公开仓库 `brilliantlee2/Flora` 保存用户文档，二进制压缩包通过 GitHub Releases 发布。
 
+单物种 ONT 可选用 [Nextflow 源码流程](docs/nextflow.md)，支持按阶段或按染色体续跑。
+原有 `flora` 和 `flora mixed` 命令仍可独立使用。
+
 ## 克隆私有仓库
 
 ```bash

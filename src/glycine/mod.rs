@@ -65,7 +65,7 @@ where
 
     let min_len = tso_seq.len().max(rtp_seq.len()).max(tail_len).max(min_len);
 
-    let fq_reader = read_fq_file(fq_file_path).unwrap();
+    let fq_reader = read_fq_file(fq_file_path)?;
     let mut encoders: Vec<GzEncoder<File>> =
         create_output_dir(output_dir_path, sample, keep_all_outputs).unwrap();
 

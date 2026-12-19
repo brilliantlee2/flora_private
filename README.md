@@ -7,6 +7,10 @@ Private source, tests, and packaging tools for Flora. Keep this repository
 private. The public `brilliantlee2/Flora` repository contains user documentation;
 binary archives are distributed through GitHub Releases.
 
+The optional [Nextflow workflow](docs/nextflow.md) runs the single-species ONT
+pipeline from a source checkout and supports stage and chromosome recovery.
+The standalone `flora` and `flora mixed` commands remain available.
+
 ## Clone the private repository
 
 ```bash

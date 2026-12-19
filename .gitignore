@@ -56,6 +56,13 @@ chrom_sizes.tsv
 !tests/fixtures/workflows/**/chrom_sizes.tsv
 
 # Pipeline outputs and logs
+/.nextflow/
+/.nextflow.log*
+/work/
+/trace*.txt
+/trace*.tsv
+/report-*.html
+/timeline-*.html
 alignment/
 barcodes/
 /glycine/
