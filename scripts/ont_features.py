@@ -82,14 +82,17 @@ def log_disk_space(label, path):
         log(f"{label}: {free:.1f} GiB ({path})")
 
 
-def open_scratch_database(path, genome_path=None):
+def open_scratch_database(path, genome_path=None, *, ordered=False):
     db = sqlite3.connect(path)
     # Disposable scratch only: a failed run is rebuilt, never resumed from this DB.
     db.execute("PRAGMA journal_mode=MEMORY")
     db.execute("PRAGMA synchronous=OFF")
     db.execute("PRAGMA cache_size=-32768")
     db.execute("PRAGMA temp_store=MEMORY")
-    db.execute("CREATE TABLE features(chrom TEXT,read_id TEXT,gene TEXT,transcript TEXT,reason TEXT,PRIMARY KEY(chrom,read_id)) WITHOUT ROWID")
+    if ordered:
+        db.execute("CREATE TABLE features(pos INTEGER PRIMARY KEY,gene TEXT,transcript TEXT,reason TEXT)")
+    else:
+        db.execute("CREATE TABLE features(chrom TEXT,read_id TEXT,gene TEXT,transcript TEXT,reason TEXT,PRIMARY KEY(chrom,read_id)) WITHOUT ROWID")
     if genome_path is None:
         db.execute("CREATE TABLE genome(read_id TEXT PRIMARY KEY,mapq INTEGER) WITHOUT ROWID")
     else:
@@ -99,7 +102,13 @@ def open_scratch_database(path, genome_path=None):
         db.execute("PRAGMA maps.synchronous=OFF")
         db.execute("PRAGMA main.cache_size=-16384")
         db.execute("PRAGMA maps.cache_size=-16384")
-        db.execute("CREATE TABLE maps.genome(read_id TEXT PRIMARY KEY,mapq INTEGER) WITHOUT ROWID")
+        if ordered:
+            # Append in primary BAM order. The covering index also returns the rowid,
+            # so the MAPQ lookup supplies a compact key for each assignment.
+            db.execute("CREATE TABLE maps.genome(read_id TEXT,mapq INTEGER)")
+            db.execute("CREATE INDEX maps.by_read ON genome(read_id,mapq)")
+        else:
+            db.execute("CREATE TABLE maps.genome(read_id TEXT PRIMARY KEY,mapq INTEGER) WITHOUT ROWID")
     return db
 
 
@@ -135,6 +144,40 @@ class ChromosomeFeatureLookup:
         self.close()
 
 
+class OrderedFeatureLookup:
+    """Read one chromosome at a time. Tagged BAM may omit reads without CB/UR."""
+
+    def __init__(self, paths):
+        self.paths = paths
+        self.chrom = None
+        self.handle = None
+
+    def lookup(self, chrom, names):
+        path = self.paths.get(chrom)
+        if path is None:  # Unannotated contig or no assembled transcripts.
+            return {}
+        if self.chrom != chrom:
+            self.close()
+            self.handle = gzip.open(path, "rt", newline="")
+            self.rows = csv.reader(self.handle, delimiter="\t", strict=True)
+            self.chrom = chrom
+        result = {}
+        for name in names:
+            for read_id, gene, tx, reason in self.rows:
+                if read_id == name:
+                    result[name] = gene, tx, reason
+                    break
+            else:
+                raise ValueError(f"BAM / feature order mismatch on {chrom} at read {name}")
+        return result
+
+    def close(self):
+        if self.handle is not None:
+            self.handle.close()
+            self.handle = None
+        self.chrom = None
+
+
 @lru_cache(maxsize=16)
 def feature_lookup_sql(count):
     placeholders = ",".join("?" for _ in range(count))
@@ -154,7 +197,7 @@ def lookup_features(db, names, chrom):
     return result
 
 
-def lookup_batch(db, table, names, chrom=None):
+def lookup_batch(db, table, names, chrom=None, *, ordered=False):
     if table == "features":
         return lookup_features(db, names, chrom)
     if table != "genome":
@@ -163,6 +206,16 @@ def lookup_batch(db, table, names, chrom=None):
     db.execute("DELETE FROM lookup_reads")
     db.executemany("INSERT INTO lookup_reads VALUES (?)", ((n,) for n in sorted(set(names))))
     # Read requests in key order for locality; one join per batch, not one SELECT/read.
+    if ordered:
+        rows = db.execute("SELECT r.read_id,g.mapq,g.rowid FROM lookup_reads r "
+                          "CROSS JOIN genome g ON g.read_id=r.read_id")
+        # Keep the last primary's MAPQ, just as INSERT OR REPLACE did. Retained
+        # duplicate names will fail the global check, even across chromosomes.
+        result = {}
+        for name, mapq, pos in rows:
+            if name not in result or result[name][1] < pos:
+                result[name] = mapq, pos
+        return result
     rows = db.execute("SELECT r.read_id,g.mapq FROM lookup_reads r CROSS JOIN genome g ON g.read_id=r.read_id")
     return {row[0]: row[1:] for row in rows}
 
@@ -315,7 +368,8 @@ def process_chromosome(item, args, root, genome, threads):
     directory = root / f"chrom_{number:05d}"
     directory.mkdir()
     genome_db = directory / "genome.sqlite"
-    db = open_scratch_database(directory / "features.sqlite", genome_path=genome_db)
+    ordered = getattr(args, "writeback", "sqlite") == "stream"
+    db = open_scratch_database(directory / "features.sqlite", genome_path=genome_db, ordered=ordered)
     try:
         assembly_kwargs = {}
         if getattr(args, "stringtie_bin", None):
@@ -325,8 +379,10 @@ def process_chromosome(item, args, root, genome, threads):
         if fasta.exists() and fasta.stat().st_size:
             remap_chromosome(db, args.bam, chrom, fasta, directory / "transcript.bam", threads)
             candidates = load_candidates(directory / "gffcompare.stringtie.gff.tmap", gtf)
-            assign_chromosome(db, chrom, directory / "transcript.bam", candidates, args.mapq)
+            assign_chromosome(db, chrom, directory / "transcript.bam", candidates, args.mapq, ordered=ordered)
         db.commit()
+        if ordered:
+            export_ordered_features(db, directory / "features.tsv.gz", chrom)
     finally:
         db.close()
     genome_db.unlink()
@@ -440,7 +496,7 @@ def make_hit(record, candidates, lengths):
     )
 
 
-def assign_chromosome(db, chrom, transcript_bam, candidates, min_mapq):
+def assign_chromosome(db, chrom, transcript_bam, candidates, min_mapq, *, ordered=False):
     import pysam
 
     started = time.monotonic()
@@ -450,7 +506,7 @@ def assign_chromosome(db, chrom, transcript_bam, candidates, min_mapq):
         lengths = dict(zip(bam.references, bam.lengths))
         batch = []
         def flush():
-            mapqs = lookup_batch(db, "genome", [name for name, _ in batch])
+            mapqs = lookup_batch(db, "genome", [name for name, _ in batch], ordered=ordered)
             pending = []
             for name, hits in batch:
                 if name not in mapqs:
@@ -459,8 +515,10 @@ def assign_chromosome(db, chrom, transcript_bam, candidates, min_mapq):
                 reason = "candidate" if hits else "no_reference_candidate"
                 if hits and gene == "-" and tx == "-":
                     reason = "ambiguous_or_zero_transcript_mapq"
-                pending.append((chrom, name, gene, tx, reason))
-            db.executemany("INSERT OR REPLACE INTO features VALUES (?,?,?,?,?)", pending)
+                key = (mapqs[name][1],) if ordered else (chrom, name)
+                pending.append((*key, gene, tx, reason))
+            sql = "VALUES (?,?,?,?)" if ordered else "VALUES (?,?,?,?,?)"
+            db.executemany("INSERT OR REPLACE INTO features " + sql, pending)
             db.commit()
             batch.clear()
         for name, records in itertools.groupby(bam, key=lambda a: a.query_name):
@@ -552,6 +610,8 @@ def remap_chromosome(db, bam_path, chrom, fasta, output, threads):
                 n_reads += 1
                 if len(pending) >= BATCH_SIZE:
                     db.executemany("INSERT OR REPLACE INTO genome VALUES (?,?)", pending)
+                    # Bound the in-memory rollback journal when building the index.
+                    db.commit()
                     pending.clear()
         if buffer:
             aligner.stdin.write(buffer)
@@ -574,7 +634,7 @@ def remap_chromosome(db, bam_path, chrom, fasta, output, threads):
 
 
 def write_tagged_assignments(db, tagged_bam, output_bam, gene_tsv, transcript_tsv, min_mapq, threads,
-                             feature_lookup=None, read_tag_db=None):
+                             feature_lookup=None, read_tag_db=None, read_ids=None):
     import pysam
     from collections import Counter
 
@@ -582,10 +642,12 @@ def write_tagged_assignments(db, tagged_bam, output_bam, gene_tsv, transcript_ts
     started = time.monotonic()
     processed = 0
     lookup_seconds = 0.0
+    id_seconds = 0.0
     tag_lookup_seconds = 0.0
     last_progress = started
     log("Starting tagged_assignment_output: bounded batches, primary records only")
-    db.execute("CREATE TABLE IF NOT EXISTS counted_reads(read_id TEXT PRIMARY KEY) WITHOUT ROWID")
+    if read_ids is None:
+        db.execute("CREATE TABLE IF NOT EXISTS counted_reads(read_id TEXT PRIMARY KEY) WITHOUT ROWID")
     with pysam.AlignmentFile(tagged_bam, "rb", threads=max(1, min(threads // 4, 2))) as source, \
             pysam.AlignmentFile(output_bam, "wb", template=source, threads=max(1, min(threads, 8))) as dest, \
             open(gene_tsv, "w") as genes, open(transcript_tsv, "w") as transcripts:
@@ -599,17 +661,23 @@ def write_tagged_assignments(db, tagged_bam, output_bam, gene_tsv, transcript_ts
                 if not batch:
                     continue
             phase = time.monotonic()
-            validate_read_ids(db, [r.query_name for r in batch])
+            names = [r.query_name for r in batch]
+            if read_ids is None:
+                validate_read_ids(db, names)
+                db.commit()
+            else:
+                read_ids.add(names)
+            id_seconds += time.monotonic() - phase
+            phase = time.monotonic()
             by_chrom = {}
-            for record in batch:
-                by_chrom.setdefault(record.reference_name, []).append(record.query_name)
+            for record, name in zip(batch, names):
+                by_chrom.setdefault(record.reference_name, []).append(name)
             features = {chrom: (feature_lookup.lookup(chrom, names) if feature_lookup is not None
                                 else lookup_batch(db, "features", names, chrom))
                         for chrom, names in by_chrom.items()}
             lookup_seconds += time.monotonic() - phase
             gene_lines, tx_lines = [], []
-            for record in batch:
-                rid = record.query_name
+            for record, rid in zip(batch, names):
                 if read_tag_db is not None:
                     apply_read_tags(record, read_tags[rid])
                 gene, tx, reason = features[record.reference_name].get(rid, ("-", "-", "no_reference_candidate"))
@@ -630,12 +698,16 @@ def write_tagged_assignments(db, tagged_bam, output_bam, gene_tsv, transcript_ts
                 stats[f"reason:{reason}"] += 1
             genes.writelines(gene_lines)
             transcripts.writelines(tx_lines)
-            db.commit()
             processed += len(batch)
             now = time.monotonic()
             if processed % 1000000 == 0 or now - last_progress >= 30:
                 log(f"tagged_assignment_output: {processed} reads, {processed / max(now - started, 0.001):.0f} reads/s")
                 last_progress = now
+    if read_ids is not None:
+        phase = time.monotonic()
+        read_ids.finish()
+        id_seconds += time.monotonic() - phase
+    log(f"Stage validate_primary_ids elapsed: {id_seconds:.2f}s (included in tagged_assignment_output)")
     if read_tag_db is not None:
         log(f"Stage batched_read_tag_lookup elapsed: {tag_lookup_seconds:.2f}s (included in tagged_assignment_output)")
     log(f"Stage batched_feature_lookup elapsed: {lookup_seconds:.2f}s (included in tagged_assignment_output)")
@@ -714,10 +786,23 @@ def finish_assignments(args, root, out, db, feature_paths):
     source_bam = args.bam if read_tags is not None else args.tagged_bam
     tag_index = (open_read_tag_index(read_tags, root / "read_tags.sqlite")
                  if read_tags is not None else nullcontext())
-    with ChromosomeFeatureLookup(feature_paths) as feature_lookup, tag_index as read_tag_db:
+    if getattr(args, "writeback", "sqlite") == "stream":
+        # This helper is only needed for Nextflow gather, not the standalone runtime.
+        if __package__:
+            from .ont_read_ids import PartitionedReadIds
+        elif __name__ == "__main__":
+            from ont_read_ids import PartitionedReadIds
+        else:
+            from scripts.ont_read_ids import PartitionedReadIds
+        checker = PartitionedReadIds(root)
+        lookup = closing(OrderedFeatureLookup(feature_paths))
+    else:
+        checker = nullcontext()
+        lookup = ChromosomeFeatureLookup(feature_paths)
+    with lookup as feature_lookup, tag_index as read_tag_db, checker as read_ids:
         stats = write_tagged_assignments(db, source_bam, args.output_bam, args.gene_assigns,
                                          args.transcript_assigns, args.mapq, args.threads,
-                                         feature_lookup=feature_lookup, read_tag_db=read_tag_db)
+                                         feature_lookup=feature_lookup, read_tag_db=read_tag_db, read_ids=read_ids)
     (out / "assignment_summary.json").write_text(json.dumps(stats, indent=2) + "\n")
 
 
@@ -857,7 +942,25 @@ def load_plan(args):
         "plan_sha256": file_digest(path), "mapq": args.mapq, "stringtie_opts": args.stringtie_opts,
         "tools": {k: v for k, v in versions.items() if k != "stringtie_executable"},
     }
+    # Keep compatibility with existing read-ID-sorted TSVs. An ordered shard
+    # must never be interpreted as a legacy index, or vice versa.
+    if args.writeback == "stream":
+        signature["writeback"] = "bam-order-v1"
     return work, signature, versions
+
+
+def export_ordered_features(db, path, chrom):
+    """Include a row even if the primary read did not align to a transcript."""
+    started = time.monotonic()
+    rows = db.execute("""
+        SELECT g.read_id, COALESCE(f.gene,'-'), COALESCE(f.transcript,'-'),
+               COALESCE(f.reason,'no_reference_candidate')
+        FROM maps.genome g LEFT JOIN features f ON f.pos=g.rowid
+        ORDER BY g.rowid
+    """)
+    with gzip.open(path, "wt", compresslevel=1, newline="") as handle:
+        csv.writer(handle, delimiter="\t", lineterminator="\n").writerows(rows)
+    log(f"Stage ordered_feature_export ({chrom}) elapsed: {time.monotonic() - started:.2f}s")
 
 
 def export_features(directory, out, chrom):
@@ -888,7 +991,10 @@ def chromosome(args):
         else:
             genome = indexed_genome(args.genome, root)
         directory, _, _ = process_chromosome((args.number, chrom, gtf), args, root, genome, args.threads)
-        export_features(directory, out, chrom)
+        if args.writeback == "stream":
+            shutil.move(str(directory / "features.tsv.gz"), str(out / "features.tsv.gz"))
+        else:
+            export_features(directory, out, chrom)
         for name in SHARD_FILES[1:]:
             source = directory / name
             if source.is_file():
@@ -905,13 +1011,16 @@ def chromosome(args):
         (out / "complete.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
-def import_shard(shard, number, chrom, signature, database):
+def verify_shard(shard, number, chrom, signature):
     metadata = json.loads((shard / "complete.json").read_text())
     if (metadata["signature"], metadata["number"], metadata["chrom"]) != (signature, number, chrom):
         raise ValueError(f"Chromosome or parameter mismatch in {shard}")
     for name in SHARD_FILES:
         if file_digest(shard / name) != metadata["files"][name]:
             raise ValueError(f"Checksum mismatch for {shard / name}")
+
+
+def import_shard(shard, chrom, database):
     # Restore sorted rows into a local, bounded-memory index for the existing BAM lookup.
     with closing(open_scratch_database(database)) as db, gzip.open(shard / "features.tsv.gz", "rt", newline="") as handle:
         rows = csv.reader(handle, delimiter="\t", strict=True)
@@ -929,22 +1038,31 @@ def gather(args):
         raise ValueError(f"Missing shards: {sorted(expected - actual)}; unexpected shards: {sorted(actual - expected)}")
     with staged_directory(args.output_dir) as out, task_scratch(args) as root:
         (out / "tool_versions.json").write_text(json.dumps(versions, indent=2) + "\n")
+        ordered = args.writeback == "stream"
+        started = time.monotonic()
+        log(f"GN/TX writeback: {args.writeback}")
         feature_paths = {}
         with transcriptome_outputs(out, args.sample) as outputs:
             for number, chrom in work.items():
                 shard = args.shards / f"shard_{number:05d}"
-                database = root / f"chrom_{number:05d}.sqlite"
-                import_shard(shard, number, chrom, signature, database)
-                feature_paths[chrom] = database
+                verify_shard(shard, number, chrom, signature)
+                if ordered:
+                    if (shard / "transcriptome.fa").stat().st_size:
+                        feature_paths[chrom] = shard / "features.tsv.gz"
+                else:
+                    database = root / f"chrom_{number:05d}.sqlite"
+                    import_shard(shard, chrom, database)
+                    feature_paths[chrom] = database
                 append_transcriptome(shard, outputs)
                 if args.save_intermediate:
                     shutil.copytree(shard / "intermediates", out / "intermediates" / f"chrom_{number:05d}")
+        log(f"Stage gather_shards elapsed: {time.monotonic() - started:.2f}s; chromosomes={len(work)}")
         # Write outside the result paths until all primary IDs have been checked globally.
         staged = argparse.Namespace(**vars(args))
         staged.output_bam = out.parent / "tagged.bam"
         staged.gene_assigns = out.parent / "genes.tsv"
         staged.transcript_assigns = out.parent / "transcripts.tsv"
-        with closing(open_scratch_database(root / "assignments.sqlite")) as db:
+        with (nullcontext() if ordered else closing(open_scratch_database(root / "assignments.sqlite"))) as db:
             finish_assignments(staged, root, out, db, feature_paths)
         with pysam.AlignmentFile(staged.output_bam, "rb") as bam:
             bam.check_index()
@@ -964,6 +1082,8 @@ def main(argv=None):
         paths.append("gtf")
     if stage in (chromosome, gather):
         paths.append("plan")
+        p.add_argument("--writeback", choices=("stream", "sqlite"), default="sqlite",
+                       help="Feature order and global ID validation used by chromosome/gather")
     if stage is chromosome:
         p.add_argument("--number", required=True, type=int)
     if stage is gather:

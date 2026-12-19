@@ -26,6 +26,8 @@ class SettingsTests(unittest.TestCase):
         self.reject("Unknown", exp_cell=45)
         self.reject("exactly one", fastq_dir="input", full_length_fastq="other")
         self.reject("mode", mode="invalid")
+        self.reject("ont_writeback", ont_writeback="invalid")
+        self.reject("stage", ont_mode="stage", ont_writeback="stream")
 
     def test_prevent_cross_sample_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -59,12 +61,19 @@ class WorkflowTests(unittest.TestCase):
                 with trace.open() as f:
                     return {row["name"]: row["status"] for row in csv.DictReader(f, delimiter="\t")}
 
+            def check_writeback(outdir, expected):
+                with (root / outdir / "qc/tiny.parameters.tsv").open() as f:
+                    parameters = dict(csv.reader(f, delimiter="\t"))
+                self.assertEqual(parameters["ont_writeback"], expected)
+
             stage = launch("stage", "--ont_mode", "stage", "--outdir", "first")
             self.assertEqual(stage["ONT_FEATURES"], "COMPLETED")
+            check_writeback("first", "sqlite")
             compare_results(root / "baseline", root / "first")
             # Inject faults in the executor, without changing any task script or inputs.
             for phase, name, target in [
                 ("chr", "ONT_CHROMOSOME", "ONT_CHROMOSOME (1)"),
+                ("gather", "ONT_GATHER", "ONT_GATHER"),
                 ("umi", "UMI_CLUSTER", "UMI_CLUSTER"),
                 ("report", "REPORT", "REPORT"),
             ]:
@@ -73,9 +82,13 @@ class WorkflowTests(unittest.TestCase):
                 cfg.write_text("process { withName: " + name + " { beforeScript = '" + fault + "' } }\n")
                 statuses = launch(phase, "-resume", "-c", str(cfg), "--ont_jobs", "2", fail=True)
                 self.assertEqual(statuses[target], "FAILED", statuses)
-                if phase == "umi":
+                if phase == "gather":
                     self.assertEqual(statuses["ONT_CHROMOSOME (0)"], "CACHED", statuses)
                     self.assertEqual(statuses["ONT_CHROMOSOME (1)"], "COMPLETED", statuses)
+                if phase == "umi":
+                    self.assertEqual(statuses["ONT_CHROMOSOME (0)"], "CACHED", statuses)
+                    self.assertEqual(statuses["ONT_CHROMOSOME (1)"], "CACHED", statuses)
+                    self.assertEqual(statuses["ONT_GATHER"], "COMPLETED", statuses)
                 if phase == "report":
                     self.assertEqual(statuses["ONT_GATHER"], "CACHED", statuses)
                     self.assertEqual(statuses["UMI_CLUSTER"], "COMPLETED", statuses)
@@ -83,6 +96,7 @@ class WorkflowTests(unittest.TestCase):
             completed = launch("recovered", "-resume", "--ont_jobs", "2")
             self.assertEqual(completed["REPORT"], "COMPLETED")
             self.assertEqual({task for task, state in completed.items() if state != "CACHED"}, {"REPORT"})
+            check_writeback("results", "stream")
             compare_results(root / "baseline", root / "results")
             repeated = launch("repeat", "-resume", "--ont_jobs", "2")
             self.assertEqual(len(repeated), 17)
@@ -97,6 +111,14 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(repaired["ONT_CHROMOSOME (0)"], "COMPLETED")
             self.assertEqual(repaired["ONT_CHROMOSOME (1)"], "CACHED")
             compare_results(root / "baseline", root / "results")
+            fallback = launch("fallback", "-resume", "--ont_jobs", "2", "--ont_writeback", "sqlite",
+                              "--outdir", "fallback")
+            for task in ("STREAM_ALIGN", "ONT_PREPARE"):
+                self.assertEqual(fallback[task], "CACHED", fallback)
+            for task in ("ONT_CHROMOSOME (0)", "ONT_CHROMOSOME (1)", "ONT_GATHER"):
+                self.assertEqual(fallback[task], "COMPLETED", fallback)
+            check_writeback("fallback", "sqlite")
+            compare_results(root / "baseline", root / "fallback")
             changed = launch("change", "-resume", "--ont_jobs", "2", "--stringtie_opts=-c 2.1")
             self.assertEqual(changed["STREAM_ALIGN"], "CACHED")
             self.assertEqual(changed["ONT_CHROMOSOME (0)"], "COMPLETED")

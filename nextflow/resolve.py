@@ -15,7 +15,7 @@ CPUS = os.cpu_count() or 1
 DEFAULTS = dict(
     fastq_dir=None, fastq=None, full_length_fastq=None, barcode_list_10bp=str(ROOT / "BC_1536.txt"),
     ref_dir=None, genome_mmi=None, isoform_gtf=None, outdir="results", sample_id="sample",
-    mode="light", ont_mode="chromosome", genome_aligner="bonefish", bonefish_bin=None,
+    mode="light", ont_mode="chromosome", ont_writeback=None, genome_aligner="bonefish", bonefish_bin=None,
     stringtie_bin=None, stringtie_opts="-c 2", ont_jobs=1, ont_temp_dir=None,
     threads=min(32, CPUS), cluster_threads=min(16, CPUS), glycine_threads=min(64, CPUS),
     glycine_jobs=10, min_len=300, umi_len=41, glycine_err="0.2,0.25", glycine_shift="200,200",
@@ -80,10 +80,15 @@ def resolve(options):
     for key in ("no_revcomp_whitelist", "require_pass_both_ends", "ont_inline_cb_ur"):
         if not isinstance(p[key], bool):
             raise ValueError(f"{key} must be true or false")
+    if p["ont_writeback"] is None:
+        p["ont_writeback"] = "stream" if p["ont_mode"] == "chromosome" else "sqlite"
     for key, choices in [("mode", ("light", "checkpoint")), ("ont_mode", ("stage", "chromosome")),
+                         ("ont_writeback", ("stream", "sqlite")),
                          ("genome_aligner", ("bonefish", "minimap2"))]:
         if p[key] not in choices:
             raise ValueError(f"{key} must be one of {choices}")
+    if p["ont_mode"] == "stage" and p["ont_writeback"] != "sqlite":
+        raise ValueError("ont_mode stage requires ont_writeback sqlite")
     if sum(bool(p[k]) for k in ("fastq", "fastq_dir", "full_length_fastq")) != 1:
         raise ValueError("Supply exactly one of --fastq, --fastq_dir and --full_length_fastq")
     if not p["ref_dir"]:
@@ -150,6 +155,8 @@ def resolve(options):
     temp = shlex.join(["--temp-dir", p["ont_temp_dir"]]) if p["ont_temp_dir"] else ""
     ont = shlex.join(["--mapq", str(p["gene_assign_mapq"]), "--stringtie-opts=" + str(p["stringtie_opts"]),
                       "--stringtie-bin", p["stringtie_bin"], "--temp-dir", p["ont_temp_dir"] or "."])
+    if p["ont_mode"] == "chromosome":
+        ont += " --writeback " + p["ont_writeback"]
     # Task hashes must also reflect tools called via absolute paths outside the task directory.
     files = {name: executable(BIN / name) for name in (
         "flora", "generate_26bp_whitelists", "prepare_read_tags", "add_cb_ur_tags", "cluster_umis_allbam",
@@ -158,7 +165,7 @@ def resolve(options):
     files["stringtie"] = p["stringtie_bin"]
     if p["genome_aligner"] == "bonefish":
         files["bonefish"] = p["bonefish_bin"]
-    for name in ("ont_features.py", "ont_matrices.py", "rna_cluster_analysis.py", "rna_violin_plot.py",
+    for name in ("ont_features.py", "ont_read_ids.py", "ont_matrices.py", "rna_cluster_analysis.py", "rna_violin_plot.py",
                  "Saturation.py", "generate_knee_plots.py", "build_report.py", "metrics_summary.py",
                  "report_template.html", "plotly-2.26.0.min.js"):
         files[name] = ROOT / "scripts" / name

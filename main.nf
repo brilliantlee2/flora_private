@@ -27,6 +27,7 @@ nextflow run main.nf --fastq_dir DIR --ref_dir DIR --sample_id NAME --barcode_li
   --fastq FILE or --full_length_fastq FILE may replace --fastq_dir.
   --mode light|checkpoint       stream cDNA or cache it for a separate alignment
   --ont_mode chromosome|stage   restart individual chromosomes or the whole ONT stage
+  --ont_writeback stream|sqlite use ordered shards (chromosome default) or rebuild indexes
   --threads N --cluster_threads N --glycine_threads N --ont_jobs N
   -resume [session-id]          reuse completed tasks in the same work directory
 See docs/nextflow.md for setup, parameters and cache retention."""
@@ -71,7 +72,8 @@ See docs/nextflow.md for setup, parameters and cache retention."""
     def tagInput = p.ont_inline_cb_ur ? tags : TAG_BAM(optionsFor(cfg, 'add_cb_ur_tags', p.cluster_threads), alignment, tags).tagged
     def source = p.ont_inline_cb_ur ? '--read-tags read_tags.tsv' : '--tagged-bam cb.bam'
     def ontTools = 'ont_features.py python pysam stringtie gffread gffcompare minimap2 samtools'
-    def ontOpts = optionsFor(cfg, ontTools, p.cluster_threads, [source: source, args: cfg.ont])
+    def outputTools = p.ont_writeback == 'stream' ? ontTools + ' ont_read_ids.py' : ontTools
+    def ontOpts = optionsFor(cfg, outputTools, p.cluster_threads, [source: source, args: cfg.ont])
     def features
     if (p.ont_mode == 'stage') {
         features = ONT_FEATURES(ontOpts + [jobs: p.ont_jobs], alignment, tagInput, genome, gtf)
