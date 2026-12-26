@@ -31,6 +31,7 @@
     {"name":"--exp-cells","aliases":[],"type":"int","required":false,"required_when":[],"default":5000,"conflicts":[],"description":"Expected cell count."},
     {"name":"--min-q","aliases":[],"type":"int","required":false,"required_when":[],"default":2,"conflicts":[],"description":"Minimum barcode base quality."},
     {"name":"--max-ed","aliases":[],"type":"int","required":false,"required_when":[],"default":2,"conflicts":[],"description":"Maximum barcode edit distance."},
+    {"name":"--barcode-whitelist-mode","aliases":[],"type":"string","required":false,"required_when":[],"default":"paired","conflicts":[],"description":"Select the abundance-based core whitelist or extend it using barcode pair support.","choices":["core","paired"]},
     {"name":"--barcode-extract-mode","aliases":["--barcode_extract_mode"],"type":"string","required":false,"required_when":[],"default":"fixed_seq","conflicts":[],"description":"Barcode extraction mode; fixed_seq is accepted and probe exits clearly."},
     {"name":"--pair-min","aliases":[],"type":"int","required":false,"required_when":[],"default":null,"conflicts":[],"description":"Fixed pair-support threshold; omission enables automatic resolution."},
     {"name":"--auto-pair-min-floor","aliases":[],"type":"int","required":false,"required_when":[],"default":10,"conflicts":[],"description":"Floor for automatic pair threshold."},

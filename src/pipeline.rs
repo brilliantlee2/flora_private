@@ -22,9 +22,11 @@ use crate::fastq::{for_each_fastq_batch, write_fastq_record};
 use crate::read_qc::ReadQcAccumulator;
 use crate::trim_cache::{CachedTrimBounds, TrimCache};
 
+mod paired_whitelist;
 mod row_spool;
 mod umi_spill;
 
+use paired_whitelist::PairedWhitelist;
 use row_spool::RowSpool;
 use umi_spill::UmiSpill;
 
@@ -39,6 +41,7 @@ pub struct PipelineConfig {
     pub assign_batchsize: usize,
     pub min_q: i32,
     pub exp_cells: usize,
+    pub paired_whitelist: bool,
     pub max_ed: usize,
     pub pair_min: Option<usize>,
     pub auto_pair_min_floor: usize,
@@ -242,13 +245,13 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
         &umi_fixed_5p,
         trim_cache.as_mut(),
         |rows| {
-            for row in rows {
+            for (len, row) in rows {
                 count_high_quality(&mut raw3, &row, true, config.min_q);
                 count_high_quality(&mut raw5, &row, false, config.min_q);
                 if let Some(writer) = &mut putative_csv {
                     writer.serialize(&row)?;
                 }
-                putative.push(&row)?;
+                putative.push(&(len, row))?;
             }
             Ok(())
         },
@@ -280,6 +283,18 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
     write_lines(config.out_dir.join("whitelist_5p.csv"), &observed_wl5)?;
     write_lines(config.out_dir.join("empty_bc_list_3p.csv"), &[])?;
     write_lines(config.out_dir.join("empty_bc_list_5p.csv"), &[])?;
+    let mut supplement = if config.paired_whitelist {
+        PairedWhitelist::new(
+            &observed_wl3,
+            &observed_wl5,
+            &full_wl3,
+            &full_wl5,
+            &raw3,
+            &raw5,
+        )
+    } else {
+        PairedWhitelist::default()
+    };
     drop(raw3);
     drop(raw5);
     drop(full_wl3);
@@ -297,35 +312,68 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
         "[timing] barcode_correction.build_indexes: {:.2}s",
         phase_t0.elapsed().as_secs_f64()
     );
-    let (mut corrected, first_pair_counts, barcode_validity_stats) = correct_spooled_reads(
+    supplement.prepare(scratch, config, &wl3_index, &wl5_index)?;
+    let (mut corrected, first_pair_counts, mut barcode_validity_stats) = correct_spooled_reads(
         config,
         scratch,
         debug_path,
         &mut putative,
         &wl3_index,
         &wl5_index,
+        &mut supplement,
     )?;
     drop(debug_dir);
     drop(putative);
     drop(wl3_index);
     drop(wl5_index);
-    let reads_total = barcode_validity_stats.total_rows;
-    let reads_demultiplexed = barcode_validity_stats.valid_any_n;
     log_step_elapsed(3, 7, step_t0);
 
     println!("[Flora] Step 4/7: filtering corrected reads and stripping fixed barcode sequence");
     let step_t0 = Instant::now();
-    let (mut clean_candidates, filtered_rows, trimmed_barcode_uniques, pair_counts, pair_stats) =
-        filter_spooled_reads(config, scratch, &mut corrected, first_pair_counts)?;
+    let (
+        mut clean_candidates,
+        mut filtered_rows,
+        mut trimmed_barcode_uniques,
+        pair_counts,
+        pair_stats,
+    ) = filter_spooled_reads(
+        config,
+        scratch,
+        &mut corrected,
+        first_pair_counts,
+        &supplement,
+    )?;
     drop(corrected);
     log_step_elapsed(4, 7, step_t0);
 
     println!("[Flora] Step 5/7: preparing clean reads and writing the pair table");
     let step_t0 = Instant::now();
-    let kept_pairs: HashSet<_> = pair_counts
-        .iter()
-        .map(|pair| ordered_pair_refs(&pair.bc5n, &pair.bc3n))
-        .collect();
+    let barcode_to_cell = assign_cells(
+        &pair_counts,
+        config.include_other_components,
+        config.max_other_component_barcodes,
+    );
+    let core_any = barcode_validity_stats.valid_any_n;
+    // If a paired output directory is reused for a core run, replace the
+    // prior diagnostic tables with the current zero-rescue result.
+    let blocked = if config.paired_whitelist
+        || config.out_dir.join("whitelist_rescue.tsv").exists()
+        || config.out_dir.join("whitelist_pairs.tsv").exists()
+    {
+        supplement.finish(
+            config,
+            &pair_counts,
+            &barcode_to_cell,
+            &mut barcode_validity_stats,
+            &mut trimmed_barcode_uniques,
+        )?
+    } else {
+        HashSet::default()
+    };
+    let reads_total = barcode_validity_stats.total_rows;
+    let reads_demultiplexed = barcode_validity_stats.valid_any_n;
+    filtered_rows += reads_demultiplexed - core_any;
+    let kept_pairs = allowed_directions(&pair_counts, &blocked);
     let mut clean_source = if config.write_clean_csv {
         let path = config.out_dir.join("ReadIDs_UMI_BC_clean.csv");
         let mut writer = csv::Writer::from_path(&path)?;
@@ -344,11 +392,6 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
 
     println!("[Flora] Step 6/7: assigning reads to graph components");
     let step_t0 = Instant::now();
-    let barcode_to_cell = assign_cells(
-        &pair_counts,
-        config.include_other_components,
-        config.max_other_component_barcodes,
-    );
     let top1_dominance = compute_top1_dominance(&pair_counts);
     let need_assigned_ids =
         !config.skip_matched_fastq || !config.skip_unmatched_fastq || !config.skip_cell_fastq;
@@ -477,7 +520,7 @@ fn extract_putative_rows(
     bc_fixed_5p: &str,
     umi_fixed_5p: &str,
     mut trim_cache: Option<&mut TrimCache>,
-    mut consume_rows: impl FnMut(Vec<PutativeRow>) -> Result<()>,
+    mut consume_rows: impl FnMut(Vec<(usize, PutativeRow)>) -> Result<()>,
 ) -> Result<ReadQcAccumulator> {
     let mut read_qc = ReadQcAccumulator::new();
     for_each_fastq_batch(paths, batch_size, |batch| {
@@ -495,7 +538,7 @@ fn extract_putative_rows(
                     if cache_enabled {
                         bounds.push(CachedTrimBounds::from_putative(&row, rec.seq.len()));
                     }
-                    rows.push(row);
+                    rows.push((rec.seq.len(), row));
                 }
                 (rows, qc, bounds)
             })
@@ -795,9 +838,10 @@ fn correct_spooled_reads(
     config: &PipelineConfig,
     scratch: &Path,
     debug_path: Option<&Path>,
-    putative: &mut RowSpool<PutativeRow>,
+    putative: &mut RowSpool<(usize, PutativeRow)>,
     wl3: &BarcodeIndex,
     wl5: &BarcodeIndex,
+    supplement: &mut PairedWhitelist,
 ) -> Result<(
     RowSpool<CorrectedRead>,
     HashMap<(String, String), usize>,
@@ -821,9 +865,13 @@ fn correct_spooled_reads(
     let mut cache5 = HashMap::default();
     let batch_size = config.assign_batchsize.clamp(1, 50_000);
     let mut rows = Vec::with_capacity(batch_size);
+    let mut lengths = Vec::with_capacity(batch_size);
+    let mut ordinal = 0;
     loop {
-        for row in source.by_ref().take(batch_size) {
-            rows.push(row?);
+        for record in source.by_ref().take(batch_size) {
+            let (len, row) = record?;
+            lengths.push(len);
+            rows.push(row);
         }
         if rows.is_empty() {
             break;
@@ -834,7 +882,7 @@ fn correct_spooled_reads(
             .par_iter()
             .map(|row| correct_from_caches(row, &cache3, &cache5, config.min_q))
             .collect();
-        for (row, corrected) in rows.iter().zip(corrected) {
+        for ((row, len), corrected) in rows.iter().zip(lengths.drain(..)).zip(corrected) {
             if let Some(writer) = &mut corrected_csv {
                 write_corrected_row(writer, &corrected)?;
             }
@@ -856,7 +904,12 @@ fn correct_spooled_reads(
                     && corrected.putative_umi_5p.trim().is_empty())
             {
                 spool.push(&corrected)?;
+            } else if !has3 && !has5 {
+                if let Some(candidate) = supplement.observe(row, len, ordinal, config)? {
+                    spool.push(&candidate)?;
+                }
             }
+            ordinal += 1;
         }
         rows.clear();
     }
@@ -1085,6 +1138,23 @@ impl<'a> CleanReadSource<'a> {
     }
 }
 
+// An original retained edge accepts both orders. For a provisional row the
+// exact direction must also have passed the independent support checks.
+fn allowed_directions<'a>(
+    pairs: &'a [PairCount],
+    blocked: &'a HashSet<(String, String)>,
+) -> HashSet<(&'a str, &'a str)> {
+    let mut kept = HashSet::default();
+    for pair in pairs {
+        kept.insert((pair.bc5n.as_str(), pair.bc3n.as_str()));
+        kept.insert((pair.bc3n.as_str(), pair.bc5n.as_str()));
+    }
+    for (a, b) in blocked {
+        kept.remove(&(a.as_str(), b.as_str()));
+    }
+    kept
+}
+
 fn kept_clean_reads<'a>(
     candidates: &mut RowSpool<CleanRead>,
     kept_pairs: &'a HashSet<(&'a str, &'a str)>,
@@ -1093,7 +1163,7 @@ fn kept_clean_reads<'a>(
         Ok(ref row)
             if !row.bc5n.is_empty()
                 && !row.bc3n.is_empty()
-                && !kept_pairs.contains(&ordered_pair_refs(&row.bc5n, &row.bc3n)) =>
+                && !kept_pairs.contains(&(row.bc5n.as_str(), row.bc3n.as_str())) =>
         {
             None
         }
@@ -1150,6 +1220,7 @@ fn filter_spooled_reads(
     scratch: &Path,
     corrected: &mut RowSpool<CorrectedRead>,
     first_pair_counts: HashMap<(String, String), usize>,
+    supplement: &PairedWhitelist,
 ) -> Result<(
     RowSpool<CleanRead>,
     usize,
@@ -1175,7 +1246,9 @@ fn filter_spooled_reads(
     let mut bc5 = HashSet::default();
     for row in corrected.reader()? {
         let row = row?;
-        if !row.bc3_corrected.is_empty()
+        let provisional = supplement.provisional(&row);
+        if !provisional
+            && !row.bc3_corrected.is_empty()
             && !row.bc5_corrected.is_empty()
             && first_pair_counts
                 .get(&corrected_pair(&row))
@@ -1192,6 +1265,11 @@ fn filter_spooled_reads(
             bc5n: strip_fixed_5p(&row.bc5_corrected),
             bc3n: revcomp_upper(&strip_fixed_3p(&row.bc3_corrected)),
         };
+        if provisional {
+            // Preserve FASTQ order without voting for a new edge, threshold or cell.
+            candidates.push(&clean)?;
+            continue;
+        }
         filtered_rows += 1;
         if !clean.bc3n.is_empty() && !bc3.contains(&clean.bc3n) {
             bc3.insert(clean.bc3n.clone());
@@ -2105,6 +2183,7 @@ read2,3p,FAILED,,failed,\n"
             assign_batchsize: 1,
             min_q: 15,
             exp_cells: 100,
+            paired_whitelist: false,
             max_ed: 1,
             pair_min: Some(2),
             auto_pair_min_floor: 1,
@@ -2157,12 +2236,16 @@ read2,3p,FAILED,,failed,\n"
             }
             corrected.push(&row).unwrap();
         }
-        let (mut candidates, filtered, trimmed, pairs, stats) =
-            filter_spooled_reads(&config, path, &mut corrected, first_pair_counts).unwrap();
-        let kept = pairs
-            .iter()
-            .map(|pair| ordered_pair_refs(&pair.bc5n, &pair.bc3n))
-            .collect();
+        let (mut candidates, filtered, trimmed, pairs, stats) = filter_spooled_reads(
+            &config,
+            path,
+            &mut corrected,
+            first_pair_counts,
+            &PairedWhitelist::default(),
+        )
+        .unwrap();
+        let blocked = HashSet::default();
+        let kept = allowed_directions(&pairs, &blocked);
         let clean = kept_clean_reads(&mut candidates, &kept)
             .unwrap()
             .collect::<Result<Vec<_>>>()
@@ -2192,7 +2275,7 @@ read2,3p,FAILED,,failed,\n"
         ] {
             rows.push(&row).unwrap();
         }
-        let kept = HashSet::from_iter([("A", "B")]);
+        let kept = HashSet::from_iter([("A", "B"), ("B", "A")]);
         let mut source = CleanReadSource::Candidates(rows, &kept);
 
         for _ in 0..2 {
@@ -2332,7 +2415,7 @@ r2,UMI3,UMI5,BC_A,,cell_000001\n"
             None,
             |rows| {
                 chunk_sizes.push(rows.len());
-                ids.extend(rows.into_iter().map(|r| r.read_id));
+                ids.extend(rows.into_iter().map(|(_, r)| r.read_id));
                 Ok(())
             },
         )

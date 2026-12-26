@@ -42,6 +42,7 @@ Usage:
     [--exp-cells 5000] \
     [--min-q 2] \
     [--max-ed 2] \
+    [--barcode-whitelist-mode core|paired] \
     [--barcode-extract-mode fixed_seq|probe] \
     [--pair-min 10] \
     [--auto-pair-min-floor 10] \
@@ -93,6 +94,9 @@ Notes:
      BAM tags: CB/CR/UR plus dual-end custom tags C5/C3/U5/U3.
   11. --barcode-extract-mode fixed_seq is the current validated mode. probe is
      reserved for a future Sockeye-style local-alignment extractor and exits clearly.
+     --barcode-whitelist-mode paired (Rust default) extends the core whitelist
+     using barcode pair support. Use core for abundance-based selection only.
+     The Python fallback supports core only.
   12. Light output is enabled by default. Trimmed cDNA reads stream directly to
       the genome aligner without creating alignment/<sample>.cdna.fastq.gz on disk.
        For a split reference index with Bonefish, use --save-intermediate or
@@ -233,6 +237,7 @@ write_parameters_tsv() {
     printf "min_q\t%s\n" "${MIN_Q}"
     printf "max_ed\t%s\n" "${MAX_ED}"
     printf "barcode_extract_mode\t%s\n" "${BARCODE_EXTRACT_MODE}"
+    printf "barcode_whitelist_mode\t%s\n" "${BARCODE_WHITELIST_MODE}"
     printf "pair_min\t%s\n" "${PAIR_MIN}"
     printf "auto_pair_min_floor\t%s\n" "${AUTO_PAIR_MIN_FLOOR}"
     printf "auto_pair_min_quantile\t%s\n" "${AUTO_PAIR_MIN_QUANTILE}"
@@ -471,6 +476,7 @@ EXP_CELLS=5000
 MIN_Q=2
 MAX_ED=2
 BARCODE_EXTRACT_MODE="fixed_seq"
+BARCODE_WHITELIST_MODE=""
 PAIR_MIN=""
 AUTO_PAIR_MIN_FLOOR=10
 AUTO_PAIR_MIN_QUANTILE=0.1
@@ -552,6 +558,12 @@ while [[ $# -gt 0 ]]; do
     --min-q) MIN_Q="$2"; shift 2 ;;
     --max-ed) MAX_ED="$2"; shift 2 ;;
     --barcode-extract-mode|--barcode_extract_mode) BARCODE_EXTRACT_MODE="$2"; shift 2 ;;
+    --barcode-whitelist-mode)
+      case "${2:-}" in
+        core|paired) BARCODE_WHITELIST_MODE="$2"; shift 2 ;;
+        *) echo "[ERROR] --barcode-whitelist-mode must be core or paired." >&2; exit 1 ;;
+      esac
+      ;;
     --pair-min) PAIR_MIN="$2"; shift 2 ;;
     --auto-pair-min-floor) AUTO_PAIR_MIN_FLOOR="$2"; shift 2 ;;
     --auto-pair-min-quantile) AUTO_PAIR_MIN_QUANTILE="$2"; shift 2 ;;
@@ -813,6 +825,15 @@ if [[ -f "${SCRIPT_DIR}/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
 fi
 
 FLORA_BIN="${SCRIPT_DIR}/target/release/flora"
+if [[ -x "${FLORA_BIN}" ]]; then
+  BARCODE_WHITELIST_MODE="${BARCODE_WHITELIST_MODE:-paired}"
+elif [[ "${BARCODE_WHITELIST_MODE}" == paired ]]; then
+  echo "[ERROR] --barcode-whitelist-mode paired requires the Flora Rust executable at ${FLORA_BIN}." >&2
+  exit 1
+elif [[ -z "${BARCODE_WHITELIST_MODE}" && "${SKIP_GLYCINE}" -eq 1 ]]; then
+  echo "[WARNING] Flora Rust executable unavailable. Python fallback uses --barcode-whitelist-mode core." >&2
+  BARCODE_WHITELIST_MODE=core
+fi
 if [[ "${SKIP_GLYCINE}" -eq 0 && ! -x "${FLORA_BIN}" ]]; then
   echo "[ERROR] Flora executable not found: ${FLORA_BIN}" >&2
   echo "[ERROR] Run 'cargo build --release' in ${SCRIPT_DIR} before using integrated Glycine." >&2
@@ -943,6 +964,9 @@ MAIN_ARGS=(
   --dominance_min "${DOMINANCE_MIN}"
   --drop_umiA_ratio_gt "${DROP_UMIA_RATIO_GT}"
 )
+if [[ -x "${FLORA_BIN}" ]]; then
+  MAIN_ARGS+=(--barcode-whitelist-mode "${BARCODE_WHITELIST_MODE}")
+fi
 if [[ "${UPSTREAM_ONLY}" -eq 0 ]]; then
   MAIN_ARGS+=(--alignment-fastq "${ALIGNMENT_FASTQ}")
 fi
@@ -972,7 +996,8 @@ fi
 if [[ "${REQUIRE_PASS_BOTH_ENDS}" -eq 1 ]]; then
   MAIN_ARGS+=(--require_pass_both_ends)
 fi
-FLORA_TRIM_CACHE_DIR="${ONT_TEMP_DIR}" run_stage flora "${SCRIPT_DIR}/main.py" "${MAIN_ARGS[@]}" 2>&1 | tee "${UPSTREAM_LOG}"
+log "Barcode whitelist mode: ${BARCODE_WHITELIST_MODE}" | tee "${UPSTREAM_LOG}"
+FLORA_INTERNAL_WORKFLOW=1 FLORA_TRIM_CACHE_DIR="${ONT_TEMP_DIR}" run_stage flora "${SCRIPT_DIR}/main.py" "${MAIN_ARGS[@]}" 2>&1 | tee -a "${UPSTREAM_LOG}"
 if [[ "${ALIGNMENT_STREAM_ACTIVE}" -eq 1 ]]; then
   exec 9>&-
 fi
@@ -1013,6 +1038,10 @@ if [[ "${UPSTREAM_ONLY}" -eq 1 ]]; then
   echo "  assigned reads            : ${READ_ASSIGNED_CELL}"
   echo "  cell read stats           : ${UPSTREAM_DIR}/cell_read_stats.csv"
   echo "  pair counts kept          : ${UPSTREAM_DIR}/pair_counts_kept.csv"
+  if [[ "${BARCODE_WHITELIST_MODE}" == paired ]]; then
+    echo "  whitelist rescue summary  : ${UPSTREAM_DIR}/whitelist_rescue.tsv"
+    echo "  supplemental pairs        : ${UPSTREAM_DIR}/whitelist_pairs.tsv"
+  fi
   if [[ "${SAVE_MERGE_DEBUG}" -eq 1 ]]; then
     echo "  pair counts all           : ${UPSTREAM_DIR}/pair_counts_all.csv"
     echo "  pair counts pairmin kept  : ${UPSTREAM_DIR}/pair_counts_pairmin_kept.csv"

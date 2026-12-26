@@ -3,9 +3,17 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Parser, ValueEnum};
 use flora::pipeline::{run_pipeline, PipelineConfig};
 use flora::workflow_runtime::{self, WorkflowKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum BarcodeWhitelistMode {
+    /// Use only the abundance-based core whitelist.
+    Core,
+    /// Extend the core whitelist using barcode pair support.
+    Paired,
+}
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Barcode, UMI, and cell assignment for Flora")]
@@ -81,6 +89,9 @@ struct Cli {
 
     #[arg(long = "barcode_extract_mode", default_value = "fixed_seq")]
     barcode_extract_mode: String,
+
+    #[arg(long = "barcode-whitelist-mode", value_enum, default_value = "paired")]
+    barcode_whitelist_mode: BarcodeWhitelistMode,
 
     #[arg(long = "light-output", action = ArgAction::SetTrue, default_value_t = true)]
     light_output: bool,
@@ -232,6 +243,7 @@ where
         full_bc_whitelist_3p: cli.full_bc_whitelist_3p,
         full_bc_whitelist_5p: cli.full_bc_whitelist_5p,
         revcomp_whitelist: !cli.no_revcomp_whitelist,
+        paired_whitelist: cli.barcode_whitelist_mode == BarcodeWhitelistMode::Paired,
         out_dir: cli.out_dir,
         batch_size: cli.batch_size,
         assign_batchsize: cli.assign_batchsize,
@@ -339,5 +351,37 @@ fn print_summary(summary: &flora::pipeline::PipelineSummary, out_dir: &std::path
     println!("\nTop cell_read_stats:");
     for row in &summary.cell_read_stats_head {
         println!("{:?}", row);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn barcode_whitelist_mode_defaults_to_paired_and_validates_explicit_choices() {
+        let parse = |extra: &[&str]| {
+            let args = [
+                "flora analyze",
+                "reads.fq",
+                "--full-bc-whitelist-3p",
+                "three.txt",
+                "--full-bc-whitelist-5p",
+                "five.txt",
+            ];
+            Cli::try_parse_from(args.into_iter().chain(extra.iter().copied()))
+                .map(|cli| cli.barcode_whitelist_mode)
+        };
+        assert_eq!(parse(&[]).unwrap(), BarcodeWhitelistMode::Paired);
+        for (name, expected) in [
+            ("core", BarcodeWhitelistMode::Core),
+            ("paired", BarcodeWhitelistMode::Paired),
+        ] {
+            assert_eq!(
+                parse(&["--barcode-whitelist-mode", name]).unwrap(),
+                expected
+            );
+        }
+        assert!(parse(&["--barcode-whitelist-mode", "unknown"]).is_err());
     }
 }

@@ -223,6 +223,28 @@ nohup ./flora \
   > "${sample_id}.log" 2>&1 &
 ```
 
+## Barcode whitelist selection
+
+The Rust workflows default to `--barcode-whitelist-mode paired`. Use
+`--barcode-whitelist-mode core` to run only the original per-end abundance
+selection and correction. Both modes use the same `--exp-cells` setting and
+barcode extraction. The Python fallback supports only `core`.
+
+After core grouping, `paired` checks reads that failed on both ends. Both
+barcodes must match the theoretical lists exactly, pass quality checks, and
+have no competing core matches. Both UMIs must be intact. The reverse direction
+must already be a retained edge in a core cell with enough reads to pass the
+cell cutoff on its own. A supplementary direction requires at least 20 such
+reads and 10 distinct raw UMI pairs. A higher manual pair cutoff or automatic
+floor also applies. These reads cannot create cells, merge groups or become
+edit-distance correction targets.
+
+Under `upstream/`, `whitelist_3p.csv`, `whitelist_5p.csv` and `pair_counts_kept.csv`
+describe the core. In paired mode, `whitelist_pairs.tsv` lists accepted
+directions as normalized 5′ and 3′ IDs. `whitelist_rescue.tsv` reports core
+and final valid-read counts and the number added. Use a separate output
+directory for each run.
+
 ## Workflow results
 
 Use a separate `--out-dir` for each run to keep results and logs together. The

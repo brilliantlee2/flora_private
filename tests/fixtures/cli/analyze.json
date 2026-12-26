@@ -31,6 +31,7 @@
     {"name":"--umi_fixed_3p","aliases":[],"type":"string","required":false,"required_when":[],"default":"GATCT","conflicts":[],"description":"Fixed 3-prime UMI motif."},
     {"name":"--BC_fixed_5p","aliases":[],"type":"string","required":false,"required_when":[],"default":"GGAAGG","conflicts":[],"description":"Fixed 5-prime barcode motif."},
     {"name":"--umi_fixed_5p","aliases":[],"type":"string","required":false,"required_when":[],"default":"CAGCA","conflicts":[],"description":"Fixed 5-prime UMI motif."},
+    {"name":"--barcode-whitelist-mode","aliases":[],"type":"string","required":false,"required_when":[],"default":"paired","conflicts":[],"description":"Select the abundance-based core whitelist or extend it using barcode pair support.","choices":["core","paired"]},
     {"name":"--barcode_extract_mode","aliases":[],"type":"string","required":false,"required_when":[],"default":"fixed_seq","conflicts":[],"description":"Barcode extractor; only fixed_seq is accepted by the pipeline.","choices":["fixed_seq"]},
     {"name":"--light-output","aliases":[],"type":"bool","required":false,"required_when":[],"default":true,"conflicts":[],"description":"Suppress matched, unmatched, and cell FASTQs unless full-output is set."},
     {"name":"--full-output","aliases":[],"type":"bool","required":false,"required_when":[],"default":false,"conflicts":[],"description":"Override light-output and retain all FASTQs."},

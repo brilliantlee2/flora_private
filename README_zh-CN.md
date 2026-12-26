@@ -199,6 +199,23 @@ nohup ./flora \
   > "${sample_id}.log" 2>&1 &
 ```
 
+## 条形码白名单筛选
+
+Rust 流程默认使用 `--barcode-whitelist-mode paired`。选择
+`--barcode-whitelist-mode core` 可只运行原有的分端丰度筛选和纠错。
+两种模式共用条形码提取逻辑和 `--exp-cells` 参数。Python 回退路径只支持 `core`。
+
+`paired` 在核心分组后复核两端均失败的 reads。两端条形码都须精确命中理论库、
+质量达标、没有相近的核心候选，且两个 UMI 结构完整。反方向的配对须已在同一
+核心细胞中保留，且该配对本身就能满足细胞最低 reads 数。补充方向至少需要
+20 条合格 reads 和 10 种不同的原始双端 UMI 组合。若手动配对门槛或自动模式
+下限更高，则用较高值。补充配对不会创建细胞、合并分组或参与近邻纠错。
+
+`upstream/` 下的 `whitelist_3p.csv`、`whitelist_5p.csv` 和 `pair_counts_kept.csv`
+记录核心结果。`paired` 模式另用 `whitelist_pairs.tsv` 记录入选的补充方向
+（标准化的 5′、3′ ID），用 `whitelist_rescue.tsv` 记录补充前后有效 reads 数和
+新增数量。每次测试建议使用独立的输出目录。
+
 ## 结果目录与文件保留
 
 建议每次运行用独立的 `--out-dir`，方便区分结果和日志。流程直接写入该目录。

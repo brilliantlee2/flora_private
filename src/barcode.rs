@@ -567,6 +567,14 @@ impl BarcodeIndex {
         self.segment_lengths.sort_unstable();
     }
 
+    // Unlike correction, ambiguity also counts as a match here. Supplementary
+    // exact pairs must not override a competing core candidate.
+    pub(crate) fn has_match(&self, bc: &str, max_ed: usize) -> bool {
+        self.candidate_ids(bc, max_ed)
+            .into_iter()
+            .any(|i| bounded_sub_edit_distance(&self.values[i], bc, max_ed).is_some())
+    }
+
     fn candidate_ids(&self, query: &str, max_ed: usize) -> Vec<usize> {
         if self.indexed_max_ed != Some(max_ed) || self.segment_index.is_empty() {
             return (0..self.values.len()).collect();
@@ -861,6 +869,9 @@ mod tests {
             2,
         );
         assert_eq!(correct_one_side_indexed(query, &tied, 2), "");
+        // Such a tie cannot be overridden by a supplementary pair.
+        assert!(tied.has_match(query, 2));
+        assert!(!tied.has_match(query, 0));
         let exact = BarcodeIndex::with_max_ed(["AAAA", "CCCC"].map(str::to_owned), 0);
         assert_eq!(correct_one_side_indexed("AAAACCCC", &exact, 0), "");
     }

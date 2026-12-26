@@ -592,6 +592,13 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertEqual(20, analyze["--min_reads_per_cell"]["default"])
         self.assertTrue(analyze["--absorb_unassigned_paired"]["default"])
 
+    def test_upstream_whitelist_modes_match_for_all_barcode_entrypoints(self):
+        for name in ("single", "mixed", "analyze"):
+            with self.subTest(fixture=name):
+                option = option_map(self.contracts[name])["--barcode-whitelist-mode"]
+                self.assertEqual("paired", option["default"])
+                self.assertEqual(["core", "paired"], option["choices"])
+
     def test_legacy_toggle_pairs_are_ordered_overrides_not_conflicts(self):
         expected_rules = [
             "full-pipeline and upstream-only are accepted together; the last occurrence wins",

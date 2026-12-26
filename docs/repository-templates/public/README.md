@@ -345,6 +345,28 @@ Mixed-species runs add a Barnyard QC section to the HTML report and write
 
 A monitored memory-optimized `flora mixed --skip-glycine` run used a 149 GB compressed full-length FASTQ containing 138,615,368 reads. With 32 workflow threads and 16 cluster threads, the process tree completed in approximately 884 minutes (14 h 44 min). The observed peak PSS was 94.964 GiB and the observed peak summed RSS was 94.973 GiB.
 
+## Barcode whitelist selection
+
+The Rust workflows default to `--barcode-whitelist-mode paired`. Use
+`--barcode-whitelist-mode core` to run only the original per-end abundance
+selection and correction. Both modes use the same `--exp-cells` setting and
+barcode extraction. The Python fallback supports only `core`.
+
+After core grouping, `paired` checks reads that failed on both ends. Both
+barcodes must match the theoretical lists exactly, pass quality checks, and
+have no competing core matches. Both UMIs must be intact. The reverse direction
+must already be a retained edge in a core cell with enough reads to pass the
+cell cutoff on its own. A supplementary direction requires at least 20 such
+reads and 10 distinct raw UMI pairs. A higher manual pair cutoff or automatic
+floor also applies. These reads cannot create cells, merge groups or become
+edit-distance correction targets.
+
+Under `upstream/`, `whitelist_3p.csv`, `whitelist_5p.csv` and `pair_counts_kept.csv`
+describe the core. In paired mode, `whitelist_pairs.tsv` lists accepted
+directions as normalized 5′ and 3′ IDs. `whitelist_rescue.tsv` reports core
+and final valid-read counts and the number added. Use a separate output
+directory for each run.
+
 ## Outputs
 
 Flora writes to `--out-dir` and uses `--sample-id` as the file prefix.
