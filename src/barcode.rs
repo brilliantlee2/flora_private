@@ -217,6 +217,90 @@ fn poly_a_start_before(rec: &FastqRecord, end: isize) -> Option<isize> {
     poly_a_trimming_idx_neg(&seq_poly_a).map(|idx| idx + end)
 }
 
+#[derive(Clone, Copy)]
+enum End {
+    FivePrime,
+    ThreePrime,
+}
+
+// Rank competing N10 + motif + N10 windows when an anchor repeats.
+// Prefer an adjacent UMI anchor to a gapped one, and require space for N10.
+fn umi_support(seq: &str, pos: usize, umi_fixed: &str, end: End) -> u8 {
+    match end {
+        End::FivePrime => {
+            let right = pos + 16;
+            let window = &seq[right..(right + 10).min(seq.len())];
+            match window.find(umi_fixed) {
+                Some(k) if right + k + umi_fixed.len() + 10 <= seq.len() => 1 + u8::from(k == 0),
+                _ => 0,
+            }
+        }
+        End::ThreePrime => {
+            let left = pos - 10;
+            let start = left.saturating_sub(10);
+            match seq[start..left].rfind(umi_fixed) {
+                Some(k) if start + k >= 10 => 1 + u8::from(start + k + umi_fixed.len() == left),
+                _ => 0,
+            }
+        }
+    }
+}
+
+fn barcode_anchor(seq: &str, fixed: &str, umi_fixed: &str, end: End) -> isize {
+    let n = seq.len();
+    let (offset, window) = match end {
+        End::FivePrime => (0, &seq[..n.min(30)]),
+        End::ThreePrime => (n.saturating_sub(30), &seq[n.saturating_sub(30)..]),
+    };
+    let Some(first) = window.find(fixed) else {
+        return -1;
+    };
+    let last = window.rfind(fixed).unwrap_or(first);
+    let outer = match end {
+        End::FivePrime => first,
+        End::ThreePrime => last,
+    };
+    let mut best = outer;
+    if first != last && fixed.len() == 6 && n >= 26 {
+        // Include overlaps such as CCTTCCTTCC. A real terminal deletion
+        // can leave a 25-base barcode next to an intact UMI. Prefer the
+        // stronger UMI evidence, then the full window at equal support.
+        let mut best_score = None;
+        let mut has_complete = false;
+        for i in first..=last {
+            let pos = offset + i;
+            if &window.as_bytes()[i..i + 6] != fixed.as_bytes() {
+                continue;
+            }
+            match end {
+                End::FivePrime if pos + 16 > n => continue,
+                End::ThreePrime if pos < 10 => continue,
+                _ => {}
+            }
+            let complete = pos >= 10 && pos + 16 <= n;
+            has_complete |= complete;
+            let score = (umi_support(seq, pos, umi_fixed, end), complete);
+            match best_score {
+                Some(prev) if score == prev => best = outer,
+                Some(prev) if score < prev => (),
+                _ => {
+                    best = i;
+                    best_score = Some(score);
+                }
+            }
+        }
+        // If all candidates are truncated, only a uniquely adjacent
+        // UMI can justify moving away from the original terminal hit.
+        if !has_complete && best_score != Some((2, false)) {
+            best = outer;
+        }
+    }
+    match end {
+        End::FivePrime => best as isize,
+        End::ThreePrime => best as isize - window.len() as isize,
+    }
+}
+
 fn extract_3p(
     rec: &FastqRecord,
     bc_fixed: &str,
@@ -231,8 +315,7 @@ fn extract_3p(
     Option<isize>,
     u8,
 ) {
-    let part_seq = slice(&rec.seq, -30, rec.seq.len() as isize);
-    let bc_loc = rfind_with_negative(&part_seq, bc_fixed);
+    let bc_loc = barcode_anchor(&rec.seq, bc_fixed, umi_fixed, End::ThreePrime);
     let bc: String;
     let mut q = None;
     let mut umi = String::new();
@@ -316,40 +399,22 @@ fn extract_5p(
     bc_fixed: &str,
     umi_fixed: &str,
 ) -> (String, isize, Option<i32>, String, Option<isize>) {
-    let part_seq = slice(&rec.seq, 0, 30);
-    let bc_loc = find_pos(&part_seq, bc_fixed);
+    let bc_loc = barcode_anchor(&rec.seq, bc_fixed, umi_fixed, End::FivePrime);
     let bc;
     let q;
     let mut umi = String::new();
     let mut umi_loc = None;
 
-    if bc_loc == 11 {
-        bc = slice(&rec.seq, 0, 26);
-        q = min_q(&slice(&rec.qual, 0, 26));
-        let find_umi_seq = slice(&rec.seq, 26, 36);
-        let urel = find_pos(&find_umi_seq, umi_fixed);
-        if urel != -1 {
-            let loc = urel + 26;
-            umi_loc = Some(loc);
-            umi = slice(&rec.seq, loc, loc + 15);
+    if bc_loc >= 0 {
+        // The motif starts at zero-based offset 10 in an unshifted barcode.
+        // Keep the original prefix for a read too short to span [1, 27).
+        let left = if bc_loc == 11 && rec.seq.len() < 27 {
+            0
         } else {
-            umi = slice(&rec.seq, 26, 41);
-        }
-    } else if bc_loc > 11 {
-        bc = slice(&rec.seq, bc_loc - 10, bc_loc + 16);
-        q = min_q(&slice(&rec.qual, bc_loc - 10, bc_loc + 16));
-        let start = bc_loc + 16;
-        let urel = find_pos(&slice(&rec.seq, start, start + 10), umi_fixed);
-        if urel != -1 {
-            let loc = urel + start;
-            umi_loc = Some(loc);
-            umi = slice(&rec.seq, loc, loc + 15);
-        } else {
-            umi = slice(&rec.seq, start, start + 15);
-        }
-    } else if bc_loc >= 0 {
-        bc = slice(&rec.seq, 0, bc_loc + 16);
-        q = min_q(&slice(&rec.qual, 0, bc_loc + 16));
+            (bc_loc - 10).max(0)
+        };
+        bc = slice(&rec.seq, left, bc_loc + 16);
+        q = min_q(&slice(&rec.qual, left, bc_loc + 16));
         let start = bc_loc + 16;
         let urel = find_pos(&slice(&rec.seq, start, start + 10), umi_fixed);
         if urel != -1 {
@@ -537,6 +602,38 @@ fn partition_ranges(length: usize, parts: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
+fn unique_best_hit<'a>(
+    bc: &str,
+    candidates: impl Iterator<Item = &'a String>,
+    max_ed: usize,
+) -> String {
+    let mut best_ed = max_ed;
+    let mut hit = None;
+    let mut tied = false;
+    for candidate in candidates {
+        // After a tie only a closer hit matters. Keep the search limit
+        // separate from the actual minimum so a 2, 2, 1 sequence resolves.
+        let limit = if tied { best_ed - 1 } else { best_ed };
+        let Some((ed, _)) = bounded_sub_edit_distance(candidate, bc, limit) else {
+            continue;
+        };
+        if hit.is_none() || ed < best_ed {
+            hit = Some(candidate);
+            best_ed = ed;
+            tied = false;
+        } else if ed == 0 {
+            return String::new();
+        } else {
+            tied = true;
+        }
+    }
+    if tied {
+        String::new()
+    } else {
+        hit.cloned().unwrap_or_default()
+    }
+}
+
 pub fn correct_one_side(bc: &str, whitelist: &HashSet<String>, max_ed: usize) -> String {
     if bc.trim().is_empty() {
         return String::new();
@@ -544,34 +641,7 @@ pub fn correct_one_side(bc: &str, whitelist: &HashSet<String>, max_ed: usize) ->
     if whitelist.contains(bc) {
         return bc.to_string();
     }
-    let mut best_ed = max_ed;
-    let mut bc_hit: Option<&String> = None;
-    let mut ambiguous = false;
-    for candidate in whitelist {
-        if let Some((ed, _)) = bounded_sub_edit_distance(candidate, bc, best_ed) {
-            if ed < best_ed {
-                best_ed = ed;
-                bc_hit = Some(candidate);
-                ambiguous = false;
-            } else if ed == best_ed {
-                if bc_hit.is_none() {
-                    bc_hit = Some(candidate);
-                    ambiguous = false;
-                } else {
-                    ambiguous = true;
-                    if best_ed == 0 {
-                        return String::new();
-                    }
-                    best_ed -= 1;
-                }
-            }
-        }
-    }
-    if ambiguous {
-        String::new()
-    } else {
-        bc_hit.cloned().unwrap_or_default()
-    }
+    unique_best_hit(bc, whitelist.iter(), max_ed)
 }
 
 pub fn correct_one_side_indexed(bc: &str, index: &BarcodeIndex, max_ed: usize) -> String {
@@ -581,35 +651,12 @@ pub fn correct_one_side_indexed(bc: &str, index: &BarcodeIndex, max_ed: usize) -
     if index.contains(bc) {
         return bc.to_string();
     }
-    let mut best_ed = max_ed;
-    let mut bc_hit: Option<&String> = None;
-    let mut ambiguous = false;
-    for candidate_id in index.candidate_ids(bc, max_ed) {
-        let candidate = &index.values[candidate_id];
-        if let Some((ed, _)) = bounded_sub_edit_distance(candidate, bc, best_ed) {
-            if ed < best_ed {
-                best_ed = ed;
-                bc_hit = Some(candidate);
-                ambiguous = false;
-            } else if ed == best_ed {
-                if bc_hit.is_none() {
-                    bc_hit = Some(candidate);
-                    ambiguous = false;
-                } else {
-                    ambiguous = true;
-                    if best_ed == 0 {
-                        return String::new();
-                    }
-                    best_ed -= 1;
-                }
-            }
-        }
-    }
-    if ambiguous {
-        String::new()
-    } else {
-        bc_hit.cloned().unwrap_or_default()
-    }
+    let candidates = index.candidate_ids(bc, max_ed);
+    unique_best_hit(
+        bc,
+        candidates.into_iter().map(|id| &index.values[id]),
+        max_ed,
+    )
 }
 
 pub fn correct_dual(
@@ -689,6 +736,172 @@ mod tests {
     fn bounded_edit_distance_respects_limit() {
         assert_eq!(bounded_levenshtein("AAAA", "AAAT", 1), Some(1));
         assert_eq!(bounded_levenshtein("AAAA", "TTTT", 2), None);
+    }
+
+    fn barcode_record(prefix: &str, bc5: &str, bc3: &str, suffix: &str) -> FastqRecord {
+        let cdna = "CTG".repeat(31);
+        let seq = format!("{prefix}{bc5}TGCTGACTGTCGCAT{cdna}CGAACGTGTAAGATC{bc3}{suffix}");
+        // Distinguish both edges of each barcode from lower-quality flanking bases.
+        let qual = format!(
+            "{}{}5{}6{}{}",
+            "!".repeat(prefix.len()),
+            "I".repeat(25),
+            "I".repeat(cdna.len() + 30),
+            "I".repeat(25),
+            "!".repeat(suffix.len())
+        );
+        assert_eq!(seq.len(), qual.len());
+        FastqRecord {
+            id: "anchor".to_string(),
+            seq,
+            qual,
+        }
+    }
+
+    #[test]
+    fn shifted_5p_anchor_uses_the_same_window_for_sequence_and_quality() {
+        let bc5 = "TAACAGCCAACCTTCCCTAAGAGTCC";
+        let rec = barcode_record("A", bc5, "AGGTGAATCAGCTACCAGGTGAATCA", "");
+        let row = extract_putative(&rec, "GCTACC", "AGATC", "CCTTCC", "TGCTG");
+        assert_eq!(row.bc_fixed_locs_50, 11);
+        assert_eq!(row.putative_bc_5p, bc5);
+        assert_eq!(row.putative_bc_min_qs_5p, Some(20));
+        assert_eq!(row.umi_fixed_locs_5p, Some(27));
+        assert_eq!(row.putative_umi_5p, "TGCTGACTGTCGCAT");
+    }
+
+    #[test]
+    fn repeated_anchors_preserve_barcodes_umis_and_cdna() {
+        // 5' hits overlap at offsets 6 and 10. With 4 extra bases both
+        // windows fit, but only the second one abuts the UMI.
+        let bc5 = "TTACTGCCTTCCTTCCTAACAGCCAA";
+        let bc3 = "TTGGCTGTTAGCTACCATGAGCTACC";
+        for (prefix, suffix) in [("", ""), ("A", ""), ("AAAA", "GGGGGGGGGG")] {
+            let rec = barcode_record(prefix, bc5, bc3, suffix);
+            let row = extract_putative(&rec, "GCTACC", "AGATC", "CCTTCC", "TGCTG");
+            assert_eq!(row.putative_bc_5p, bc5);
+            assert_eq!(row.putative_bc, bc3);
+            assert_eq!(row.bc_fixed_locs_50, 10 + prefix.len() as isize);
+            assert_eq!(row.bc_fixed_locs, -16 - suffix.len() as isize);
+            assert_eq!(row.putative_bc_min_qs_5p, Some(20));
+            assert_eq!(row.putative_bc_min_qs, Some(21));
+            assert_eq!(row.putative_umi_5p, "TGCTGACTGTCGCAT");
+            assert_eq!(row.putative_umi, "CGAACGTGTAAGATC");
+            assert_eq!(row.umi_fixed_locs_5p, Some(26 + prefix.len() as isize));
+            assert_eq!(row.umi_fixed_locs, Some(-31 - suffix.len() as isize));
+            assert_eq!(row.read_types, if suffix.is_empty() { 2 } else { 6 });
+            let (start, end) = cdna_trim_bounds(&row, rec.seq.len(), true, true).unwrap();
+            assert_eq!(&rec.seq[start..end], "CTG".repeat(31));
+            assert_eq!(&rec.qual[start..end], "I".repeat(93));
+        }
+    }
+
+    #[test]
+    fn repeated_3p_anchor_recovers_quality_even_without_a_umi() {
+        let bc = "TTGGCTGTTAGCTACCATGAGCTACC";
+        let rec = FastqRecord {
+            id: "missing_umi".into(),
+            seq: format!("{}{bc}", "CGT".repeat(50)),
+            qual: format!("{}$I", "I".repeat(174)),
+        };
+        let (barcode, loc, quality, _, umi_loc, _, _, read_type) =
+            extract_3p(&rec, "GCTACC", "AGATC");
+        assert_eq!(barcode, bc);
+        assert_eq!(loc, -16);
+        assert_eq!(quality, Some(3));
+        assert_eq!(umi_loc, None);
+        assert_eq!(read_type, 4);
+    }
+
+    #[test]
+    fn keeps_terminal_fallback_for_partial_or_equally_supported_anchors() {
+        for (seq, loc, len) in [
+            ("AAAAAACCTTCCGGGGGGGGGG", 6, 22),
+            ("AAAAAAAAAAACCTTCCGGGGGGGGG", 11, 26),
+            ("AAAAAAAAAACCTTCCTTCCGGGGGGGGGGTTTTTTTTTTTTTTTTTTTT", 10, 26),
+        ] {
+            let rec = FastqRecord {
+                id: "partial".into(),
+                seq: seq.into(),
+                qual: "I".repeat(seq.len()),
+            };
+            let (bc, pos, q, _, _) = extract_5p(&rec, "CCTTCC", "TGCTG");
+            assert_eq!(pos, loc);
+            assert_eq!(bc, &seq[..len]);
+            assert_eq!(q, Some(40));
+        }
+    }
+
+    #[test]
+    fn closer_hit_overrides_an_earlier_tie_in_any_order() {
+        let query = "TGAATGCGTGGCTACCTTCCTAGGTG";
+        let a = "TGACTGAGTGGCTACCTTCCTAGGTG";
+        let b = "TTAATGCGTAGCTACCTTCCTAGGTG";
+        let best = "TGCATGCGTGGCTACCTTCCTAGGTG";
+        for order in [
+            [a, b, best],
+            [b, a, best],
+            [a, best, b],
+            [b, best, a],
+            [best, a, b],
+            [best, b, a],
+        ] {
+            let values = order.map(str::to_owned);
+            let index = BarcodeIndex::with_max_ed(values.clone(), 2);
+            assert_eq!(correct_one_side_indexed(query, &index, 2), best);
+            assert_eq!(
+                correct_one_side(query, &values.into_iter().collect(), 2),
+                best
+            );
+        }
+        // If the new minimum also ties, or two complete substrings match,
+        // there is no unique best candidate.
+        let tied = BarcodeIndex::with_max_ed(
+            [a, b, best, "TGTATGCGTGGCTACCTTCCTAGGTG"].map(str::to_owned),
+            2,
+        );
+        assert_eq!(correct_one_side_indexed(query, &tied, 2), "");
+        let exact = BarcodeIndex::with_max_ed(["AAAA", "CCCC"].map(str::to_owned), 0);
+        assert_eq!(correct_one_side_indexed("AAAACCCC", &exact, 0), "");
+    }
+
+    #[test]
+    fn truncated_barcodes_with_adjacent_umis_beat_internal_decoys() {
+        // One outer base is missing at each end. A complete window on
+        // either decoy would consume UMI bases and shift the cDNA bounds.
+        let bc5 = &"TAACAGCCAACCTTCCTTCCACTACA"[1..];
+        let bc3 = &"ATGAGCTACCGCTACCTTGGCTGTTA"[..25];
+        let cdna = "CTG".repeat(30);
+        let seq = format!("{bc5}TGCTGACTGTCGCAT{cdna}CGAACGTGTAAGATC{bc3}");
+        let rec = FastqRecord {
+            id: "partial".into(),
+            qual: "I".repeat(seq.len()),
+            seq,
+        };
+        let row = extract_putative(&rec, "GCTACC", "AGATC", "CCTTCC", "TGCTG");
+        assert_eq!(row.bc_fixed_locs_50, 9);
+        assert_eq!(row.bc_fixed_locs, -15);
+        assert_eq!(row.putative_bc_5p, bc5);
+        assert_eq!(row.putative_bc, bc3);
+        assert_eq!(row.putative_umi_5p, "TGCTGACTGTCGCAT");
+        assert_eq!(row.putative_umi, "CGAACGTGTAAGATC");
+        let (start, end) = cdna_trim_bounds(&row, rec.seq.len(), true, true).unwrap();
+        assert_eq!(&rec.seq[start..end], cdna);
+    }
+
+    #[test]
+    fn partial_windows_need_a_unique_adjacent_umi_to_relocate() {
+        let five = "TACTGCCTTCCTTCCTAACAGCCAA";
+        let three = "TTGGCTGTTAGCTACCCGCTACCGG";
+        let anchor5 = |seq: &str| barcode_anchor(seq, "CCTTCC", "TGCTG", End::FivePrime);
+        let anchor3 = |seq: &str| barcode_anchor(seq, "GCTACC", "AGATC", End::ThreePrime);
+        assert_eq!(anchor5(&format!("{five}TGCTGACTGTCGCAT")), 9);
+        assert_eq!(anchor3(&format!("CGAACGTGTAAGATC{three}")), -15);
+        assert_eq!(anchor5(&format!("{five}GGTGCTGACTGTCGCAT")), 5);
+        assert_eq!(anchor3(&format!("CGAACGTGTAAGATCGG{three}")), -8);
+        // An exact UMI motif also occurs inside the barcode. No unique anchor.
+        assert_eq!(anchor5("ATACCTTCCCCTTCCTTACTGCTGATGCTGACTGTCGCAT"), 3);
+        assert_eq!(anchor3("CGAACGTGTAAGATCCGAGATCAGTGCTACCCGCTACCGG"), -8);
     }
 
     #[test]

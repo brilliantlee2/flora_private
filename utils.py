@@ -260,35 +260,7 @@ def _match_bc_row(row, whitelist, max_ed, minQ):
 
     if not row.putative_bc or row.putative_bc in whitelist: #若bc为空或者bc在白名单中，直接返回
         return [row.putative_bc, row.putative_umi, strand]
-    else: #若这个barcode不为空，但是不在白名单中，需要尝试纠错
-        bc = row.putative_bc
-    
-    best_ed = max_ed #2
-    bc_hit = ''
-
-    #对于不在white list中的barcode 这个是whitelist.csv
-    #以下代码暂无问题 202508281418
-    for i in whitelist:
-        ed, end_idx = sub_edit_distance(i, bc, best_ed)  #直接和white list中的做比较
-        if ed < best_ed:
-            best_ed = ed
-            bc_hit = i #最佳匹配到的一个white list中的barcode
-        elif ed == best_ed:
-            if not bc_hit:
-                bc_hit = i
-            else: 
-                bc_hit = 'ambiguous'
-                best_ed -= 1
-                if best_ed < 0:
-                    return ['', row.putative_umi, strand]
-    
-    if bc_hit == 'ambiguous' or bc_hit == '':
-        return ['', row.putative_umi, strand] #如果矫正失败，那么将bc_corrected一列变为空，putative_umi不变
-    else:
-        pass
-            
-    out_umi = row.putative_umi
-    return [bc_hit, out_umi, strand]
+    return [correct_bc_one_side(row.putative_bc, whitelist, max_ed), row.putative_umi, strand]
 
 def assign_read_batches(r_batch,
                         whitelist_3p, whitelist_5p,
@@ -714,6 +686,47 @@ def multiprocessing_submit(func, iterator, n_process=mp.cpu_count()-1 ,
             job_to_yield += 1
 
 
+def _barcode_anchor(seq, part, fixed, umi_fixed, *, three_prime):
+    """Rank terminal anchors by UMI support, then by complete barcode span."""
+    first = part.find(fixed)
+    if first < 0:
+        return -1
+    last = part.rfind(fixed)
+    original = last if three_prime else first
+    offset = len(part) if three_prime else 0
+    if first == last or len(fixed) != 6 or len(seq) < 26:
+        return original - offset
+
+    # Check windows against the full read, including any bases outside `part`.
+    origin = len(seq) - len(part) if three_prime else 0
+    best, best_score = original, (-1, False)
+    has_complete = False
+    pos = first
+    while pos >= 0:
+        left, right = origin + pos - 10, origin + pos + 16
+        # Outer truncation can leave the UMI and the inner boundary intact.
+        if (three_prime and left >= 0) or (not three_prime and right <= len(seq)):
+            complete = left >= 0 and right <= len(seq)
+            has_complete |= complete
+            support = 0
+            if three_prime:
+                umi = seq.rfind(umi_fixed, max(0, left - 10), left)
+                if umi >= 10:
+                    support = 2 if umi + len(umi_fixed) == left else 1
+            else:
+                umi = seq.find(umi_fixed, right, right + 10)
+                if umi >= 0 and umi + len(umi_fixed) + 10 <= len(seq):
+                    support = 2 if umi == right else 1
+            score = (support, complete)
+            if score > best_score:
+                best, best_score = pos, score
+            elif score == best_score:
+                best = original
+        pos = part.find(fixed, pos + 1)  # allow overlapping motifs
+    # Without a full window, only a uniquely adjacent UMI justifies moving.
+    return (best if has_complete or best_score[0] == 2 else original) - offset
+
+
 def get_3p_features(read_info, read_ids, putative_bcs,bc_fixed_locs,putative_bc_min_qs, umis, umi_fixed_locs, post_umi_flankings, polyA_starts,read_types, BC_fixed, umi_fixed):
     part_id = read_info.id
     part_seq = read_info.seq[-30:]
@@ -726,7 +739,7 @@ def get_3p_features(read_info, read_ids, putative_bcs,bc_fixed_locs,putative_bc_
     polyA_start = None
     read_type = None
     
-    BC_fixed_loc = rfind_with_negative(part_seq, BC_fixed)
+    BC_fixed_loc = _barcode_anchor(read_info.seq, part_seq, BC_fixed, umi_fixed, three_prime=True)
     bc_fixed_locs.append(BC_fixed_loc)
     if BC_fixed_loc == -16:
         putative_bc = read_info.seq[-26:]
@@ -922,7 +935,6 @@ def get_5p_features(read_info,read_ids_5p, putative_bcs_5p, bc_fixed_locs_5p, pu
     
     part_id = read_info.id
     part_seq = read_info.seq[:30]
-    part_qv = read_info.q_letter[:30]
     read_ids_5p.append(part_id)
     putative_bc_min_q = None
     umi = None
@@ -931,35 +943,15 @@ def get_5p_features(read_info,read_ids_5p, putative_bcs_5p, bc_fixed_locs_5p, pu
     polyA_start = None
     read_type = None
 
-    BC_fixed_loc = find_pos(part_seq, BC_fixed_5p)
+    BC_fixed_loc = _barcode_anchor(read_info.seq, part_seq, BC_fixed_5p, umi_fixed_5p, three_prime=False)
     bc_fixed_locs_5p.append(BC_fixed_loc)
 
-    if BC_fixed_loc == 11: #正好在第一个11 base
-        putative_bc = read_info.seq[:26]
-        putative_bcs_5p.append(putative_bc)
-        putative_bc_min_q = min([ord(x) for x in part_qv[:26]]) -33
-        putative_bc_min_qs_5p.append(putative_bc_min_q)
-        #locate umi
-        find_umi_seq = read_info.seq[26:36] #barcode再往后10bp去找固定序列
-        umi_fixed_loc_re = find_pos(find_umi_seq, umi_fixed_5p)
-
-        if umi_fixed_loc_re != -1: #可以找到umi
-            umi_fixed_loc = umi_fixed_loc_re + 26 #相对于read的位置
-            umi_fixed_locs_5p.append(umi_fixed_loc)
-            umi = read_info.seq[umi_fixed_loc : umi_fixed_loc + 15] #还是用15吧，和3‘端保持一致
-            umis_5p.append(umi)
-
-            #post_umi_flanking = read_info.seq[umi_fixed_loc + 10 + 5 : umi_fixed_loc - 10]
-        else: 
-            #如果找不到umi 直接往后截取15bp 
-            umi = read_info.seq[26:26+15] #
-            umis_5p.append(umi)
-            umi_fixed_locs_5p.append(umi_fixed_loc) #固定序列location还是为NaN 两种方案，1：单独对这种read这一端的5bp固定序列做LD检测，然后往后推10bp认为是固定序列；2.先粗略找到，然后和3’端进行结合，再根据LD找到最相似的
-            
-    elif BC_fixed_loc > 11: #固定序列偏后，说明barcode靠后
-        putative_bc = read_info.seq[BC_fixed_loc-10 : BC_fixed_loc+16]
-        putative_bcs_5p.append(putative_bc)
-        putative_bc_min_q = min([ord(x) for x in read_info.q_letter[BC_fixed_loc-10:BC_fixed_loc+16]]) -33
+    if BC_fixed_loc >= 11:
+        # Keep the prefix if a shifted read is too short for [1, 27).
+        left = 0 if BC_fixed_loc == 11 and len(read_info.seq) < 27 else BC_fixed_loc - 10
+        right = BC_fixed_loc + 16
+        putative_bcs_5p.append(read_info.seq[left:right])
+        putative_bc_min_q = min(map(ord, read_info.q_letter[left:right])) - 33
         putative_bc_min_qs_5p.append(putative_bc_min_q)
         #locate umi
         find_umi_seq = read_info.seq[BC_fixed_loc + 6 + 10  :BC_fixed_loc + 6 + 10 +10 ] #barcode再往后10bp去找固定序列
@@ -1022,23 +1014,21 @@ def correct_bc_one_side(bc, whitelist, max_ed):
 
     best_ed = max_ed
     bc_hit = ''
-
-    for i in whitelist:
-        ed, _ = sub_edit_distance(i, bc, best_ed)
-        if ed < best_ed:
-            best_ed = ed
-            bc_hit = i
+    ambiguous = False
+    for candidate in whitelist:
+        # Tighten the search after a tie without changing the observed best distance.
+        limit = best_ed - 1 if ambiguous else best_ed
+        ed, _ = sub_edit_distance(candidate, bc, limit)
+        if ed > limit:
+            continue
+        if not bc_hit or ed < best_ed:
+            best_ed, bc_hit, ambiguous = ed, candidate, False
         elif ed == best_ed:
-            if not bc_hit:
-                bc_hit = i
-            else:
-                bc_hit = 'ambiguous'
-                best_ed -= 1
-                if best_ed < 0:
-                    return ''
-    if bc_hit in ('', 'ambiguous'):
-        return ''
-    return bc_hit
+            if best_ed == 0:
+                return ''
+            ambiguous = True
+    return '' if ambiguous else bc_hit
+
 
 def _quality_below_min(q, min_q):
     if not min_q or q is None or pd.isna(q):
