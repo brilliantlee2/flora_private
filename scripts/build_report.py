@@ -1261,7 +1261,7 @@ def new_report_markup(sections, show_saturation=False):
         mean reads per cell and downsampling fractions are required.</p>"""
     return f"""
 <style>
-  .report-section {{ margin-bottom: 1.3rem; }}
+  .report-section {{ margin-bottom: 1.5rem; }}
   .section-heading {{
     display: flex;
     align-items: center;
@@ -1298,12 +1298,7 @@ def new_report_markup(sections, show_saturation=False):
     background: var(--bg-surface-hover);
     color: var(--text-secondary);
   }}
-  .help-list {{ margin: 0; display: grid; grid-template-columns: minmax(155px, 23%) 1fr; gap: .65rem 1rem; }}
-  .help-panel .help-list dt, .help-panel .help-list dd {{ margin: 0; font-size: .9rem; line-height: 1.55; }}
-  .help-panel .help-list dd {{ color: #34465a; }}
-  .help-button {{ cursor: pointer; }}
-  .help-button:hover, .help-button[aria-expanded="true"] {{ background: #103c68; }}
-  .help-button:focus-visible {{ outline: 3px solid #7dbef5; outline-offset: 3px; }}
+  .help-list {{ margin: 0; }}
   .help-list dt {{
     margin-top: 0.7rem;
     color: var(--text-primary);
@@ -1452,7 +1447,7 @@ def new_report_markup(sections, show_saturation=False):
   }}
   .run-context strong {{ color: #095e66; margin-right: 1rem; }}
   .run-context span + span {{ border-left: 1px solid #becbd9; padding-left: .8rem; margin-left: .8rem; }}
-  .report-caption, .report-section .dynamic-note {{
+  .report-caption {{
     color: #52657b; font-size: .87rem; line-height: 1.55; margin: .65rem 0 .9rem;
   }}
   .detail-title {{ margin: 1.6rem 0 0; font-size: 1.02rem; }}
@@ -1469,7 +1464,6 @@ def new_report_markup(sections, show_saturation=False):
   .depth-stat {{ color: #334b64; font-size: 1rem; }}
   .depth-stat strong {{ color: #1358a2; margin-left: .45rem; font-size: 1.4rem; }}
   .violin-panel, .summary-plot-col {{ min-width: 0; }}
-  .summary-plot-col {{ border: 1px solid var(--border-color); border-radius: 10px; overflow: hidden; }}
   .stats-table:not(.sequencing-table) {{ table-layout: auto; }}
   .report-section .stats-table {{ font-size: .91rem; line-height: 1.4; font-variant-numeric: tabular-nums; }}
   .report-section .stats-table .metric-value {{ font-size: .95rem; }}
@@ -1479,47 +1473,43 @@ def new_report_markup(sections, show_saturation=False):
   .report-section .sequencing-table .percent-column {{ width: 24%; }}
   .report-section .plot-panel:has(#read-qc-yield:empty) {{ display: none; }}
   .report-section .report-grid.three:has(#read-qc-yield:empty) {{ grid-template-columns: repeat(2, minmax(0,1fr)); }}
-  .summary-section .summary-cards {{ margin: 0; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 1rem; }}
-  .summary-cards .summary-card {{ padding: 1.2rem; }}
-  .summary-card-content .value {{ font-size: clamp(1.9rem,3.15vw,2.75rem); }}
-  .summary-card-content .label {{ font-size: .92rem; }}
-  .report-section, .report-section:hover {{ transform: none; padding: 1.45rem; box-shadow: var(--shadow-sm); }}
+  /* Keep the report clear of the template's fixed navigation and menu button. */
+  @media (min-width: 1201px) and (max-width: 1439px) {{
+    body > .container {{ margin-left: 180px; }}
+  }}
+  @media (max-width: 1200px) {{
+    .sample-info-container, .library-selector-container {{ padding-left: 3.5rem; }}
+    .sample-info-container {{ flex-wrap: wrap; }}
+  }}
   @media (max-width: 1000px) {{
     .metric-strip {{ grid-auto-flow: row; grid-template-columns: repeat(3,1fr); gap: 1rem 0; }}
     .metric-strip > div {{ border: none; }}
-    .summary-section .summary-cards {{ grid-template-columns: repeat(2,minmax(0,1fr)); }}
-    .report-grid.three, .report-section .report-grid.three:has(#read-qc-yield:empty) {{ grid-template-columns: 1fr; }}
   }}
   @media (max-width: 620px) {{
-    .help-list {{ display: block; }}
-    .help-panel .help-list dt:not(:first-child) {{ margin-top: .75rem; }}
+    .sample-info-container .library-topbar-right {{ min-width: 0; max-width: 100%; flex-basis: auto; padding-right: 0; }}
     .metric-strip {{ grid-template-columns: repeat(2, minmax(0,1fr)); }}
     .metric-strip > div {{ padding: 0 .55rem; }}
-    .report-section .plot-panel, .report-section .table-panel {{ padding: .45rem; }}
-    .report-section, .report-section:hover {{ padding: .85rem !important; }}
     .report-section .stats-table td.metric-value {{ font-size: .8rem; }}
     .report-section .sequencing-table {{ min-width: 0; table-layout: auto; }}
     .report-section .sequencing-table th, .report-section .sequencing-table td {{ padding: .45rem .25rem !important; font-size: .73rem; }}
     .report-section .sequencing-table .metric-column {{ width: 39%; }}
     .report-section .sequencing-table .read-count-column {{ width: 37%; }}
     .report-section .sequencing-table .percent-column {{ width: 24%; }}
-    .report-section .section-heading h2 {{ font-size: 1.12rem; }}
-    .summary-card-content .value {{ font-size: 1.5rem; }}
-    .summary-card-content .label {{ font-size: .82rem; }}
   }}
   @media (max-width: 900px) {{
+    .report-section .report-grid.three:has(#read-qc-yield:empty),
     .report-grid.two,
     .report-grid.three,
     .summary-detail-grid,
     .summary-violin-grid {{ grid-template-columns: 1fr; }}
   }}
 </style>
-{sections.get("run_context", "")}
 <div class="tab-content">
   <div class="tab-pane active" id="summary-tab">
     <section class="summary-section report-section" data-library-content="gene-expression">
       {sections["sample_title"]}
       <div class="summary-cards">{sections["summary_cards"]}</div>
+      {sections.get("run_context", "")}
     </section>
 
     <section class="section-card report-section" data-library-content="gene-expression">

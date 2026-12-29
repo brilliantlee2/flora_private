@@ -639,6 +639,16 @@ class ReportTemplateContractTests(unittest.TestCase):
         self.assertNotIn(">ATAC<", template)
         self.assertLess(TEMPLATE_PATH.stat().st_size, 1_500_000)
 
+    def test_floating_navigation_stays_separate_from_the_library_selector(self):
+        template = self.build_report.load_report_template()
+        content = template.split('<div class="content-area">', 1)[1]
+        before_header = content.split('<div class="sample-info-container">', 1)[0]
+        self.assertIn('<aside class="inline-nav">', before_header)
+        for tab in ("summary", "cells", "library"):
+            self.assertIn(f'data-tab="{tab}"', before_header)
+        self.assertRegex(template, r"\.inline-nav\s*\{\s*position:\s*fixed")
+        self.assertNotIn('class="inline-nav"', content.split('<div class="library-topbar">', 1)[1])
+
     def test_barcode_rank_plot_uses_only_the_5prime_curve(self):
         source = BUILD_REPORT_PATH.read_text(encoding="utf-8")
 
