@@ -57,6 +57,21 @@ BARNYARD_SUMMARY_METRICS = (
         "rate",
     ),
 )
+BARNYARD_FILTER_METRICS = (
+    ("cells_before_ambient_filter", "Cells before filter", "count"),
+    ("cells_removed_by_ambient_filter", "Cells removed", "count"),
+)
+BARNYARD_PURITY_METRICS = (
+    ("human_mean_purity", "Human singlets", "rate"),
+    ("mouse_mean_purity", "Mouse singlets", "rate"),
+    ("overall_purity", "Overall purity", "rate"),
+)
+BARNYARD_CROSS_SPECIES_METRICS = (
+    ("human_singlet_mouse_fraction_median", "Mouse in human (median)", "rate"),
+    ("human_singlet_mouse_fraction_p95", "Mouse in human (P95)", "rate"),
+    ("mouse_singlet_human_fraction_median", "Human in mouse (median)", "rate"),
+    ("mouse_singlet_human_fraction_p95", "Human in mouse (P95)", "rate"),
+)
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPORT_TEMPLATE_PATH = SCRIPT_DIR / "report_template.html"
 PLOTLY_JS_PATH = SCRIPT_DIR / "plotly-2.26.0.min.js"
@@ -91,6 +106,7 @@ def parse_args():
     parser.add_argument("--whitelist-5p", default=None)
     parser.add_argument("--read-assigned-cell", default=None)
     parser.add_argument("--barcode-to-cell", default=None)
+    parser.add_argument("--barcode-validity-tsv", help="Per-end counts from barcode_validity_summary.tsv")
     parser.add_argument("--glycine-stats", default=None)
     parser.add_argument("--skip-glycine", action="store_true")
     parser.add_argument("--knee-plot-3p", default=None)
@@ -277,7 +293,7 @@ def pbmc_metric_rows_3col(rows):
         '<div class="stats-table-container"><table class="stats-table sequencing-table">'
         '<colgroup><col class="metric-column"><col class="read-count-column">'
         '<col class="percent-column"></colgroup>'
-        '<thead><tr><th>Metric</th><th>Read count</th><th>Percent</th></tr></thead>'
+        '<thead><tr><th>Metric</th><th>Read count</th><th>% of raw</th></tr></thead>'
         f"<tbody>{body}</tbody></table></div>"
     )
 
@@ -322,7 +338,7 @@ def pbmc_title_block(title, help_id, help_html, sample_id=None):
     return f"""
         <div class="section-heading">
             <h2>{html.escape(title_text)}</h2>
-            <button class="help-button" type="button" onclick="show('{html.escape(help_id)}')" aria-label="Show help">?</button>
+            <button class="help-button" type="button" onclick="show('{html.escape(help_id)}')" aria-label="Show definitions for {html.escape(title)}" aria-controls="{html.escape(help_id)}" aria-expanded="false">?</button>
             <div id="{html.escape(help_id)}" class="help-panel">
                 {help_html}
             </div>
@@ -334,7 +350,7 @@ def pbmc_section_bar(title, help_id, help_html, width_px=240):
     return f"""
         <div class="section-heading">
             <h2>{html.escape(title)}</h2>
-            <button class="help-button" type="button" onclick="show('{html.escape(help_id)}')" aria-label="Show help">?</button>
+            <button class="help-button" type="button" onclick="show('{html.escape(help_id)}')" aria-label="Show definitions for {html.escape(title)}" aria-controls="{html.escape(help_id)}" aria-expanded="false">?</button>
             <div id="{html.escape(help_id)}" class="help-panel">
                 {help_html}
             </div>
@@ -354,16 +370,61 @@ def help_dl(items):
 def barnyard_report_section(payload):
     if payload is None:
         return ""
-    help_html = help_dl([
-        ("UMI axes", "Human UMI is shown on the x-axis and Mouse UMI on the y-axis."),
+    ambient = payload.get("ambientThreshold")
+    cutoff = f"{ambient:,} UMIs" if ambient else "the ambient threshold"
+    filter_help = (
+        "Ambient filtering was disabled for this run."
+        if ambient == 0 else
+        f"A cell is removed only if its human and mouse counts are both below {cutoff}. "
+        "Cells meeting the cutoff in either species are retained. This filter applies only to Barnyard QC."
+    )
+    singlet = payload.get("singletThreshold", "NA")
+    dominance = singlet if singlet != "NA" else "the configured singlet threshold"
+    help_items = [
+        ("UMI axes", "Human UMI counts are on the x-axis and Mouse UMI counts on the y-axis. "
+         "Each distinct combination of cell, gene and UMI counts once."),
         ("Class colors", "Human singlets are green, mouse singlets are blue, mixed cells are red, and unclassified cells are gray."),
-        ("Ambient filtering", "Cells with both species' UMI counts below the configured ambient threshold are excluded before this summary."),
-        ("Singlets", "Cells whose UMI fraction meets the configured human- or mouse-dominance threshold."),
-        ("Mixed cells", "Classified cells containing both species that do not meet either singlet threshold."),
-        ("Cross-species doublet rate", "Mixed cells divided by classified human singlet, mouse singlet, and mixed cells."),
-        ("Display sampling", "For more than 100,000 valid cells, deterministic per-class display sampling limits browser memory while legend counts retain all valid cells."),
-    ])
+        ("Ambient filtering", filter_help),
+        ("Singlets", f"A cell is a singlet when one species’ UMI fraction reaches {dominance}. "
+         "The denominator includes human, mouse and other UMIs in the cell."),
+        ("Mixed cells", "Human and mouse UMIs are both present, and both fractions fall below the singlet threshold."),
+        ("Unclassified cells", "Retained cells that meet neither the singlet nor the mixed-cell criteria."),
+        ("Cross-species doublet rate", "Mixed cells divided by the sum of human singlets, mouse singlets and mixed cells. "
+         "Unclassified cells are excluded. This rate cannot detect same-species doublets. "
+         "If there are no classified cells, the rate is NA."),
+    ]
+    if payload.get("purityRows"):
+        help_items.append((
+            "Singlet purity",
+            "For each species, divide its UMI count in its singlets by all UMIs in those singlets. "
+            "Overall purity pools both groups, weighting each cell by its total UMI count. A zero denominator gives NA.",
+        ))
+    if payload.get("crossSpeciesRows"):
+        help_items.append((
+            "Cross-species UMI fractions",
+            "Mouse in human is the mouse UMI fraction in each human singlet. Human in mouse reverses the species. "
+            "The median and P95 (95th percentile) summarize these per-cell fractions. NA means the statistic is unavailable.",
+        ))
+    help_items.append((
+        "Display sampling",
+        f"Above {BARNYARD_MAX_POINTS:,} valid cells, display sampling retains up to "
+        f"{BARNYARD_MAX_POINTS_PER_CLASS:,} cells per class. Legend counts and summary values use the full data.",
+    ))
+    help_html = help_dl(help_items)
     summary_table = pbmc_metric_rows(payload.get("summaryRows", []))
+    panels = [
+        f'<div class="table-panel"><h4 class="plot-title">{title}</h4>{pbmc_metric_rows(payload[key])}</div>'
+        for key, title in (
+            ("filterRows", "Filtering and classification"),
+            ("purityRows", "Singlet purity"),
+            ("crossSpeciesRows", "Cross-species UMI fractions"),
+        )
+        if payload.get(key)
+    ]
+    details = ""
+    if panels:
+        columns = {1: "one", 2: "two", 3: "three"}[len(panels)]
+        details = f'<div class="report-grid {columns} barnyard-details" style="margin-top: 1rem">{"".join(panels)}</div>'
     if payload.get("displayed", 0):
         plot_content = """
           <div id="barnyard-umi" class="dynamic-plot-wide barnyard-plot"></div>
@@ -385,6 +446,7 @@ def barnyard_report_section(payload):
           {plot_content}
         </div>
       </div>
+      {details}
     </section>
     """
 
@@ -491,7 +553,7 @@ def build_read_summary(report_df, qc_df, skip_glycine, glycine_stats):
 
 def load_whitelist(path):
     if not path or not Path(path).exists():
-        return set()
+        return None
     return {
         line.strip().split(",")[0]
         for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -509,16 +571,6 @@ def barcode_rank_payload(path, whitelist_path):
     if not path or not Path(path).exists():
         return None
     total = count_data_rows(path)
-    if total == 0:
-        return {
-            "rank": [],
-            "count": [],
-            "is_true": [],
-            "displayed_points": 0,
-            "original_points": 0,
-            "true_points": 0,
-            "noise_points": 0,
-        }
     if total <= BARCODE_RANK_MAX_POINTS:
         keep_ranks = set(range(1, total + 1))
     else:
@@ -542,7 +594,7 @@ def barcode_rank_payload(path, whitelist_path):
         for rank, row in enumerate(reader, start=1):
             barcode = str(row.get("barcode", "")).strip()
             count = value_to_float(row.get("count", 0)) or 0.0
-            called = not whitelist or barcode in whitelist
+            called = whitelist is not None and barcode in whitelist
             if called:
                 true_points += 1
             else:
@@ -554,11 +606,11 @@ def barcode_rank_payload(path, whitelist_path):
     return {
         "rank": ranks,
         "count": counts,
-        "is_true": is_true,
+        "is_true": is_true if whitelist is not None else None,
         "displayed_points": len(ranks),
         "original_points": total,
-        "true_points": true_points,
-        "noise_points": noise_points,
+        "true_points": true_points if whitelist is not None else None,
+        "noise_points": noise_points if whitelist is not None else None,
     }
 
 
@@ -579,9 +631,11 @@ def _finite_nonnegative_integer(value):
     return int(number)
 
 
-def barnyard_summary_rows(path):
+def barnyard_metric_values(path, *, optional=False):
     path = Path(path) if path else None
     if path is None or not path.is_file():
+        if optional:
+            return {}
         _barnyard_warning(f"Barnyard summary TSV is missing: {path}")
         return None
     try:
@@ -590,48 +644,88 @@ def barnyard_summary_rows(path):
         _barnyard_warning(f"cannot read Barnyard summary TSV {path}: {exc}")
         return None
     if not {"metric", "value"}.issubset(frame.columns):
-        _barnyard_warning("Barnyard summary TSV must contain metric and value columns")
+        _barnyard_warning(f"Barnyard summary TSV {path} must contain metric and value columns")
         return None
 
-    selected_names = {name for name, _, _ in BARNYARD_SUMMARY_METRICS}
-    selected = frame[frame["metric"].astype(str).isin(selected_names)]
-    duplicate_names = sorted(
-        name for name, count in selected["metric"].value_counts().items() if count > 1
-    )
-    if duplicate_names:
+    duplicates = frame["metric"].duplicated(keep=False)
+    required = {name for name, _, _ in BARNYARD_SUMMARY_METRICS}
+    duplicate_names = required.intersection(frame.loc[duplicates, "metric"])
+    if duplicate_names and not optional:
         _barnyard_warning(
             "Barnyard summary contains duplicate selected metric(s): "
-            + ", ".join(duplicate_names)
+            + ", ".join(sorted(duplicate_names))
         )
         return None
+    # Never pick one of several conflicting values for an optional field.
+    return dict(zip(frame.loc[~duplicates, "metric"], frame.loc[~duplicates, "value"]))
 
-    values = {
-        str(row.metric): row.value
-        for row in selected[["metric", "value"]].itertuples(index=False)
-    }
+
+def barnyard_rate(raw_value):
+    try:
+        value = float(str(raw_value).strip())
+    except (TypeError, ValueError):
+        return "NA"
+    return format_percent(value) if 0 <= value <= 1 else "NA"
+
+
+def barnyard_rows(values, metrics, *, optional=False):
     invalid_count = 0
     rows = []
-    for name, label, value_type in BARNYARD_SUMMARY_METRICS:
+    for name, label, value_type in metrics:
+        if optional and name not in values:
+            continue
         raw_value = values.get(name)
         if value_type == "count":
             value = _finite_nonnegative_integer(raw_value)
             formatted = f"{value:,}" if value is not None else "NA"
         else:
-            try:
-                value = float(str(raw_value).strip())
-            except (TypeError, ValueError):
-                value = None
-            if value is None or not math.isfinite(value) or not 0 <= value <= 1:
-                formatted = "NA"
-            else:
-                formatted = format_percent(value)
-        if formatted == "NA":
+            formatted = barnyard_rate(raw_value)
+        # A blank rate is the expected output when there are no classified cells.
+        undefined_rate = (
+            name == "cross_species_doublet_rate_among_classified"
+            and raw_value == ""
+            and all(
+                _finite_nonnegative_integer(values.get(key)) == 0
+                for key in ("human_singlet_cells", "mouse_singlet_cells", "mixed_cells")
+            )
+        )
+        if formatted == "NA" and not optional and not undefined_rate:
             invalid_count += 1
         rows.append({"Metric": label, "Value": formatted})
 
     if invalid_count:
         _barnyard_warning(f"{invalid_count} invalid Barnyard summary values displayed as NA")
     return rows
+
+
+def barnyard_summary_rows(path):
+    values = barnyard_metric_values(path)
+    return None if values is None else barnyard_rows(values, BARNYARD_SUMMARY_METRICS)
+
+
+def barnyard_details(summary_path, summary, singlet_threshold):
+    directory = Path(summary_path).parent
+    filters = barnyard_metric_values(directory / "barnyard_filter_summary.tsv", optional=True) or {}
+    purity = barnyard_metric_values(directory / "barnyard_overall_purity.tsv", optional=True) or {}
+    filter_rows = barnyard_rows(filters, BARNYARD_FILTER_METRICS, optional=True)
+    ambient = _finite_nonnegative_integer(filters.get("ambient_umi_threshold_each_species"))
+    if filters.get("ambient_filter_enabled", "").strip().lower() in ("false", "0"):
+        ambient = 0
+    if ambient is not None:
+        filter_rows.append({
+            "Metric": "UMI cutoff per species",
+            "Value": f"{ambient:,} UMIs" if ambient else "Disabled",
+        })
+    singlet = barnyard_rate(singlet_threshold)
+    if singlet != "NA":
+        filter_rows.append({"Metric": "Singlet threshold", "Value": singlet})
+    return {
+        "ambientThreshold": ambient,
+        "singletThreshold": singlet,
+        "filterRows": filter_rows,
+        "purityRows": barnyard_rows(purity, BARNYARD_PURITY_METRICS, optional=True),
+        "crossSpeciesRows": barnyard_rows(summary, BARNYARD_CROSS_SPECIES_METRICS, optional=True),
+    }
 
 
 class BarnyardPointSampler:
@@ -705,15 +799,15 @@ class BarnyardPointSampler:
         return traces
 
 
-def barnyard_payload(summary_path, per_cell_path):
+def barnyard_payload(summary_path, per_cell_path, *, singlet_threshold=None):
     if not summary_path and not per_cell_path:
         return None
     if not summary_path or not per_cell_path:
         _barnyard_warning("both Barnyard summary and per-cell TSVs are required")
         return None
 
-    summary_rows = barnyard_summary_rows(summary_path)
-    if summary_rows is None:
+    summary = barnyard_metric_values(summary_path)
+    if summary is None:
         return None
 
     per_cell_path = Path(per_cell_path)
@@ -798,7 +892,8 @@ def barnyard_payload(summary_path, per_cell_path):
         _barnyard_warning(f"skipped {invalid_row_count} invalid per-cell rows")
 
     return {
-        "summaryRows": summary_rows,
+        "summaryRows": barnyard_rows(summary, BARNYARD_SUMMARY_METRICS),
+        **barnyard_details(summary_path, summary, singlet_threshold),
         "traces": sampler.finish(),
         "classCounts": sampler.class_counts,
         "totalValid": sum(sampler.class_counts.values()),
@@ -928,20 +1023,39 @@ def safe_read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def summary_rows(report_df, qc_df):
+def fraction_in_cells(qc_df):
+    # The Rust export stores a formatted percentage. Older exports use a ratio.
+    if {"Metric", "Value"}.issubset(qc_df.columns):
+        values = qc_df.loc[qc_df["Metric"] == "Fraction reads in cells", "Value"]
+        if not values.empty:
+            raw = values.iloc[0]
+            value = value_to_float(raw)
+            if value is not None:
+                return format_percent(value / 100 if str(raw).strip().endswith("%") else value)
+    return "NA"
+
+
+def summary_rows(report_df, qc_df, per_cell):
     items = [
         ("Estimated cells", "Estimated cells"),
         ("Input reads", "Input reads"),
         (MEAN_READS_PER_CELL_METRIC, MEAN_READS_PER_CELL_METRIC),
+        ("Mean cell-associated reads per cell", "Mean cell-associated reads per cell"),
+        ("Mean UMI counts per cell", "Mean UMI counts per cell"),
         ("UMIs per cell (median)", "UMIs per cell (median)"),
+        ("Mean genes per cell", "Mean Genes per cell"),
         ("Genes per cell (median)", "Genes per cell (median)"),
         ("Unique genes", "Unique genes"),
         ("Unique isoforms", "Unique isoforms"),
     ]
-    return [
-        {"Metric": label, "Value": format_integer(metric(report_df, qc_df, name))}
+    rows = [
+        {"Metric": label, "Value": format_number(metric(report_df, qc_df, name))}
         for label, name in items
     ]
+    rows.append({"Metric": "Fraction reads in cells", "Value": fraction_in_cells(qc_df)})
+    if per_cell.get("mitoMedian") is not None:
+        rows.append({"Metric": "Median mitochondrial reads", "Value": format_percent(per_cell["mitoMedian"] / 100)})
+    return rows
 
 
 def mapping_rows(report_df, qc_df, denominator):
@@ -961,15 +1075,111 @@ def mapping_rows(report_df, qc_df, denominator):
 
 def per_cell_payload(path):
     df = read_tsv(path, required=False)
+    payload = {"total": len(df), "reads": [], "umis": [], "genes": [], "mito_percent": []}
     if df.empty:
-        return {"reads": [], "umis": [], "genes": [], "mito_percent": []}
-    keep = min(len(df), 20000)
-    if len(df) > keep:
-        df = df.sample(n=keep, random_state=1)
-    payload = {}
+        return payload
+    if "mito_percent" in df:
+        mito = pd.to_numeric(df["mito_percent"], errors="coerce")
+        mito = mito[mito.map(math.isfinite)]
+        if not mito.empty:
+            payload["mitoMedian"] = float(mito.median())
+    if len(df) > 20000:
+        df = df.sample(n=20000, random_state=1)
     for col in ["reads", "umis", "genes", "mito_percent"]:
-        payload[col] = pd.to_numeric(df.get(col, pd.Series(dtype=float)), errors="coerce").fillna(0).tolist()
+        if col in df:
+            values = pd.to_numeric(df[col], errors="coerce")
+            payload[col] = values[values.map(math.isfinite)].tolist()
     return payload
+
+
+def metric_strip(items):
+    pairs = "".join(
+        f"<div><dt>{html.escape(label)}</dt><dd>{html.escape(value)}</dd></div>"
+        for label, value in items
+    )
+    return f'<dl class="metric-strip">{pairs}</dl>' if pairs else ""
+
+
+def valid_yield_curve(curve):
+    # Older summaries subtracted longer reads and could repeat a cutoff.
+    xs, ys = curve.get("x_kb", []), curve.get("y_gb", [])
+    if len(xs) != len(ys):
+        return False
+    points = sorted(zip(xs, ys))
+    return all(x1 < x2 and y1 >= y2 for (x1, y1), (x2, y2) in zip(points, points[1:]))
+
+
+def read_qc_strip(data):
+    quality = data.get("quality", {})
+    length = data.get("length", {})
+    yields = data.get("yield_above_length", {})
+    return metric_strip([
+        ("Mean read quality", format_number(quality.get("mean"))),
+        ("Median read quality", format_number(quality.get("median"))),
+        ("Mean read length (bp)", format_number(length.get("mean"))),
+        ("Median read length (bp)", format_number(length.get("median"))),
+        ("N50 (bp)", format_integer(yields.get("n50_bp"))),
+    ])
+
+
+def saturation_label(saturation):
+    pairs = []
+    for depth, rate in zip(saturation.get("fraction", []), saturation.get("saturation", [])):
+        fraction, value = value_to_float(depth), value_to_float(rate)
+        if fraction is not None and value is not None and 0 <= value <= 1:
+            pairs.append((fraction, value))
+    if not pairs:
+        return ""
+    fraction, rate = max(pairs)
+    label = ("Full-depth sequencing saturation" if fraction == 1 else
+             f"Sequencing saturation at {fraction * 100:g}% depth")
+    return f'<div class="depth-stat">{label} <strong>{format_percent(rate)}</strong></div>'
+
+
+def barcode_validity_section(path):
+    if not path or not Path(path).is_file():
+        return ""
+    with open(path, encoding="utf-8", newline="") as handle:
+        record = next(csv.DictReader(handle, delimiter="\t"), {})
+    fields = [("3′ only", "only_3p_n"), ("5′ only", "only_5p_n"),
+              ("Both ends", "both_n"), ("Neither end", "neither_n")]
+    try:
+        total = int(record["total_rows"])
+        counts = [int(record[key]) for _, key in fields]
+        if min(counts) < 0 or sum(counts) != total:
+            raise ValueError("inconsistent counts")
+    except (KeyError, TypeError, ValueError):
+        print("WARNING: incomplete or inconsistent barcode validity counts", file=sys.stderr)
+        return ""
+    any_end = format_percent((total - counts[3]) / total if total else None)
+    one_end = format_percent((counts[0] + counts[1]) / total if total else None)
+    items = [(label, f"{format_percent(count / total if total else None)} · {count:,}")
+             for (label, _), count in zip(fields, counts)]
+    return f"""
+        <h3 class="detail-title">Barcode validity by end</h3>
+        <p class="report-caption">Of {total:,} reads checked, <strong>{any_end}</strong> had at least
+        one valid barcode after correction and <strong>{one_end}</strong> had exactly one valid end.</p>
+        {metric_strip(items)}
+    """
+
+
+def run_context(params, skip_glycine, mixed):
+    # Do not expose absolute paths or command-line arguments in shared reports.
+    parts = ["Mixed species" if mixed else "Single species"]
+    ref = params.get("ref_dir") or str(Path(params.get("gene_fasta", "")).parent)
+    if Path(ref).name:
+        parts.append("Reference " + Path(ref).name)
+    if params.get("feature_backend"):
+        parts.append(params["feature_backend"].upper() + " assignment")
+    if params.get("gene_assign_mapq"):
+        parts.append("Gene MAPQ ≥ " + params["gene_assign_mapq"])
+    if params.get("exp_cells"):
+        parts.append("Expected cells " + format_integer(params["exp_cells"]))
+    parts.append("Supplied full-length reads" if skip_glycine else "Glycine enabled")
+    labels = "".join(f"<span>{html.escape(item)}</span>" for item in parts)
+    if params.get("example_data") == "synthetic":
+        labels = "<strong>Synthetic example · simulated counts and coordinates</strong>" + labels
+    return f'<div class="run-context">{labels}</div>'
 
 
 def violin_data_uri(values, color, title, ylabel):
@@ -1017,8 +1227,26 @@ def violin_data_uri(values, color, title, ylabel):
 
 
 def new_report_markup(sections, show_saturation=False):
+    if sections.get("has_embedding", True):
+        cluster_content = """
+      <div class="report-grid two">
+        <div class="plot-panel">
+          <h4 class="plot-title">RNA Cluster Assignment</h4>
+          <div id="rna-cluster-assignment" class="dynamic-plot-wide"></div>
+        </div>
+        <div class="plot-panel">
+          <h4 class="plot-title">UMI Count</h4>
+          <div id="rna-umi-counts" class="dynamic-plot-wide"></div>
+        </div>
+      </div>"""
+        if sections.get("cluster_note"):
+            cluster_content += f'<p class="report-caption">{sections["cluster_note"]}</p>'
+    else:
+        cluster_content = """
+      <p role="status" class="report-caption"><strong>Clustering unavailable.</strong>
+      The data did not support a fitted embedding. Cell-level QC summaries remain available above.</p>"""
     if show_saturation:
-        saturation_content = """
+        saturation_content = sections.get("saturation_value", "") + """
       <p class="dynamic-note">Mean reads per cell is the Summary value at full
         depth scaled by each downsampling fraction. The curves use
         downsampled reads from the processed read table.</p>
@@ -1033,7 +1261,7 @@ def new_report_markup(sections, show_saturation=False):
         mean reads per cell and downsampling fractions are required.</p>"""
     return f"""
 <style>
-  .report-section {{ margin-bottom: 1.5rem; }}
+  .report-section {{ margin-bottom: 1.3rem; }}
   .section-heading {{
     display: flex;
     align-items: center;
@@ -1070,7 +1298,12 @@ def new_report_markup(sections, show_saturation=False):
     background: var(--bg-surface-hover);
     color: var(--text-secondary);
   }}
-  .help-list {{ margin: 0; }}
+  .help-list {{ margin: 0; display: grid; grid-template-columns: minmax(155px, 23%) 1fr; gap: .65rem 1rem; }}
+  .help-panel .help-list dt, .help-panel .help-list dd {{ margin: 0; font-size: .9rem; line-height: 1.55; }}
+  .help-panel .help-list dd {{ color: #34465a; }}
+  .help-button {{ cursor: pointer; }}
+  .help-button:hover, .help-button[aria-expanded="true"] {{ background: #103c68; }}
+  .help-button:focus-visible {{ outline: 3px solid #7dbef5; outline-offset: 3px; }}
   .help-list dt {{
     margin-top: 0.7rem;
     color: var(--text-primary);
@@ -1088,13 +1321,13 @@ def new_report_markup(sections, show_saturation=False):
   .report-grid.three {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
   .summary-detail-grid {{
     display: grid;
-    grid-template-columns: minmax(260px, 0.8fr) minmax(0, 1.7fr);
+    grid-template-columns: minmax(340px, 1fr) minmax(0, 1.75fr);
     gap: 1rem;
     align-items: stretch;
   }}
   .summary-violin-grid {{
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0.75rem;
   }}
   .plot-panel,
@@ -1196,7 +1429,7 @@ def new_report_markup(sections, show_saturation=False):
     display: flex;
     align-items: center;
     justify-content: center;
-    min-height: 390px;
+    min-height: 265px;
     max-width: 100%;
     overflow: hidden;
   }}
@@ -1209,10 +1442,71 @@ def new_report_markup(sections, show_saturation=False):
   }}
   .summary-violin-plot {{
     width: 100%;
-    height: 390px;
+    height: 265px;
     min-width: 0;
   }}
   .empty-plot {{ color: var(--text-muted); }}
+  .run-context {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 0;
+    color: #47596e; margin: .35rem 0 1rem; line-height: 1.35; font-size: .82rem;
+  }}
+  .run-context strong {{ color: #095e66; margin-right: 1rem; }}
+  .run-context span + span {{ border-left: 1px solid #becbd9; padding-left: .8rem; margin-left: .8rem; }}
+  .report-caption, .report-section .dynamic-note {{
+    color: #52657b; font-size: .87rem; line-height: 1.55; margin: .65rem 0 .9rem;
+  }}
+  .detail-title {{ margin: 1.6rem 0 0; font-size: 1.02rem; }}
+  .metric-strip {{
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr);
+    background: #f3f7fc; padding: 1rem .3rem; border-radius: .7rem;
+    margin: 0 0 1rem; font-variant-numeric: tabular-nums;
+  }}
+  .metric-strip > div {{ padding: 0 1rem; border-right: 1px solid #d6e0ed; }}
+  .metric-strip > div:last-child {{ border: 0; }}
+  .metric-strip dt {{ color: #445c76; font-size: .83rem; line-height: 1.4; }}
+  .metric-strip dd {{ color: #153d68; font-size: 1.32rem; font-weight: 650; margin-top: .2rem; }}
+  #library-tab .metric-strip dd {{ font-size: 1rem; }}
+  .depth-stat {{ color: #334b64; font-size: 1rem; }}
+  .depth-stat strong {{ color: #1358a2; margin-left: .45rem; font-size: 1.4rem; }}
+  .violin-panel, .summary-plot-col {{ min-width: 0; }}
+  .summary-plot-col {{ border: 1px solid var(--border-color); border-radius: 10px; overflow: hidden; }}
+  .stats-table:not(.sequencing-table) {{ table-layout: auto; }}
+  .report-section .stats-table {{ font-size: .91rem; line-height: 1.4; font-variant-numeric: tabular-nums; }}
+  .report-section .stats-table .metric-value {{ font-size: .95rem; }}
+  .report-section .sequencing-table {{ min-width: 0; }}
+  .report-section .sequencing-table .metric-column {{ width: 44%; }}
+  .report-section .sequencing-table .read-count-column {{ width: 32%; }}
+  .report-section .sequencing-table .percent-column {{ width: 24%; }}
+  .report-section .plot-panel:has(#read-qc-yield:empty) {{ display: none; }}
+  .report-section .report-grid.three:has(#read-qc-yield:empty) {{ grid-template-columns: repeat(2, minmax(0,1fr)); }}
+  .summary-section .summary-cards {{ margin: 0; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 1rem; }}
+  .summary-cards .summary-card {{ padding: 1.2rem; }}
+  .summary-card-content .value {{ font-size: clamp(1.9rem,3.15vw,2.75rem); }}
+  .summary-card-content .label {{ font-size: .92rem; }}
+  .report-section, .report-section:hover {{ transform: none; padding: 1.45rem; box-shadow: var(--shadow-sm); }}
+  @media (max-width: 1000px) {{
+    .metric-strip {{ grid-auto-flow: row; grid-template-columns: repeat(3,1fr); gap: 1rem 0; }}
+    .metric-strip > div {{ border: none; }}
+    .summary-section .summary-cards {{ grid-template-columns: repeat(2,minmax(0,1fr)); }}
+    .report-grid.three, .report-section .report-grid.three:has(#read-qc-yield:empty) {{ grid-template-columns: 1fr; }}
+  }}
+  @media (max-width: 620px) {{
+    .help-list {{ display: block; }}
+    .help-panel .help-list dt:not(:first-child) {{ margin-top: .75rem; }}
+    .metric-strip {{ grid-template-columns: repeat(2, minmax(0,1fr)); }}
+    .metric-strip > div {{ padding: 0 .55rem; }}
+    .report-section .plot-panel, .report-section .table-panel {{ padding: .45rem; }}
+    .report-section, .report-section:hover {{ padding: .85rem !important; }}
+    .report-section .stats-table td.metric-value {{ font-size: .8rem; }}
+    .report-section .sequencing-table {{ min-width: 0; table-layout: auto; }}
+    .report-section .sequencing-table th, .report-section .sequencing-table td {{ padding: .45rem .25rem !important; font-size: .73rem; }}
+    .report-section .sequencing-table .metric-column {{ width: 39%; }}
+    .report-section .sequencing-table .read-count-column {{ width: 37%; }}
+    .report-section .sequencing-table .percent-column {{ width: 24%; }}
+    .report-section .section-heading h2 {{ font-size: 1.12rem; }}
+    .summary-card-content .value {{ font-size: 1.5rem; }}
+    .summary-card-content .label {{ font-size: .82rem; }}
+  }}
   @media (max-width: 900px) {{
     .report-grid.two,
     .report-grid.three,
@@ -1220,6 +1514,7 @@ def new_report_markup(sections, show_saturation=False):
     .summary-violin-grid {{ grid-template-columns: 1fr; }}
   }}
 </style>
+{sections.get("run_context", "")}
 <div class="tab-content">
   <div class="tab-pane active" id="summary-tab">
     <section class="summary-section report-section" data-library-content="gene-expression">
@@ -1229,6 +1524,7 @@ def new_report_markup(sections, show_saturation=False):
 
     <section class="section-card report-section" data-library-content="gene-expression">
       {sections["read_qc_bar"]}
+      {sections.get("read_qc_values", "")}
       <div class="report-grid three">
         <div class="plot-panel"><div id="read-qc-quality" class="dynamic-plot"></div></div>
         <div class="plot-panel"><div id="read-qc-length" class="dynamic-plot"></div></div>
@@ -1242,7 +1538,10 @@ def new_report_markup(sections, show_saturation=False):
       {sections["summary_bar"]}
       <div class="summary-detail-grid">
         <div class="table-panel">{sections["summary_rows"]}</div>
-        <div class="summary-violin-grid">{sections["summary_violin_plots"]}</div>
+        <div class="violin-panel">
+          <div class="summary-violin-grid">{sections["summary_violin_plots"]}</div>
+          <p class="report-caption">{sections.get("sampling_note", "")}</p>
+        </div>
       </div>
     </section>
 
@@ -1266,26 +1565,19 @@ def new_report_markup(sections, show_saturation=False):
 
     <section class="section-card report-section" data-library-content="gene-expression">
       {sections["rna_cluster_bar"]}
-      <div class="report-grid two">
-        <div class="plot-panel">
-          <h4 class="plot-title">RNA Cluster Assignment</h4>
-          <div id="rna-cluster-assignment" class="dynamic-plot-wide"></div>
-        </div>
-        <div class="plot-panel">
-          <h4 class="plot-title">UMI Count</h4>
-          <div id="rna-umi-counts" class="dynamic-plot-wide"></div>
-        </div>
-      </div>
+      {cluster_content}
     </section>
   </div>
 
   <div class="tab-pane" id="library-tab">
     <section class="section-card report-section" data-library-content="gene-expression">
       {sections["sequencing_bar"]}
+      <p class="report-caption">Percentages use raw reads. Gene and transcript assignments are evaluated independently.</p>
       <div class="report-grid two">
         <div class="table-panel" id="ReadSummaryTable">{sections["read_summary_rows"]}</div>
         <div class="plot-panel"><div id="read-assignment-plot" class="dynamic-plot-wide"></div></div>
       </div>
+      {sections.get("barcode_detail", "")}
     </section>
 
     <section class="section-card report-section" data-library-content="gene-expression">
@@ -1431,7 +1723,9 @@ def build_html(args, payload, sections):
   function show(id) {{
     const el = document.getElementById(id);
     if (!el) return;
-    el.style.display = el.style.display === "none" || !el.style.display ? "block" : "none";
+    const open = el.style.display !== "block";
+    el.style.display = open ? "block" : "none";
+    el.parentElement.querySelector("button").setAttribute("aria-expanded", String(open));
   }}
   document.querySelectorAll('.nav-tabs a').forEach(link => {{
     link.addEventListener('click', ev => {{
@@ -1479,9 +1773,14 @@ def build_html(args, payload, sections):
     marker: {{color: "rgba(15, 76, 129, 0.8)", line: {{color: "#0F4C81", width: 1}}}},
     hovertemplate: "%{{x}}<br>%{{y:,.0f}} reads<extra></extra>"
   }}], {{
-    height: 420,
+    height: 400,
     title: {{text: "Read assignment summary", font: {{size: 14}}}},
-    xaxis: {{title: {{text: ""}}}},
+    margin: {{l: 58, r: 25, t: 50, b: 66}},
+    xaxis: {{
+      tickmode: "array", tickvals: payload.readSummary.labels,
+      ticktext: payload.readSummary.labels.map(label => label.replace(/[- ]/, "<br>")),
+      tickangle: 0, automargin: true
+    }},
     yaxis: {{title: {{text: "Reads"}}}}
   }});
 
@@ -1497,13 +1796,18 @@ def build_html(args, payload, sections):
     }}));
   }}
   if (rq.yield_above_length) {{
-    plotIf("read-qc-yield", [{{x: rq.yield_above_length.x_kb || [], y: rq.yield_above_length.y_gb || [], type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}}}], pbmcLineLayout("Base yield above read length", "Read length cutoff (kb)", "Yield above cutoff (Gb)", {{
+    const cutoffs = rq.yield_above_length.x_kb || [];
+    plotIf("read-qc-yield", [{{
+      x: cutoffs, y: rq.yield_above_length.y_gb || [], type: "scatter",
+      mode: cutoffs.length === 1 ? "markers" : "lines", line: {{color: "#1358A2", width: 3}},
+      hovertemplate: "Length ≥ %{{x}} kb<br>Yield %{{y}} Gb<extra></extra>"
+    }}], pbmcLineLayout("Base yield above read length", "Read length cutoff (kb)", "Yield at or above cutoff (Gb)", {{
       height: 360
     }}));
   }}
 
   const perCell = payload.perCell || {{}};
-  function plotTemplateViolin(id, values, label) {{
+  function plotTemplateViolin(id, values, label, percent = false) {{
     const cleanValues = (values || []).filter(value => Number.isFinite(Number(value))).map(Number);
     plotIf(id, [{{
       type: "violin",
@@ -1520,10 +1824,10 @@ def build_html(args, payload, sections):
       line: {{color: "#2980b9"}},
       hoveron: "violins",
       name: "",
-      hovertemplate: "%{{y:,.0f}}<extra></extra>"
+      hovertemplate: percent ? "%{{y:.2f}}%<extra></extra>" : "%{{y:,.0f}}<extra></extra>"
     }}], {{
-      height: 390,
-      margin: {{l: 25, r: 0, t: 40, b: 25}},
+      height: 265,
+      margin: {{l: 55, r: 16, t: 40, b: 32}},
       plot_bgcolor: "white",
       paper_bgcolor: "white",
       hovermode: "closest",
@@ -1543,7 +1847,7 @@ def build_html(args, payload, sections):
         zeroline: false
       }},
       annotations: [{{
-        text: "Count",
+        text: percent ? "Percent" : "Count",
         x: 0,
         y: 1,
         yshift: 30,
@@ -1559,15 +1863,23 @@ def build_html(args, payload, sections):
   plotTemplateViolin("violin-reads", perCell.reads, "Reads");
   plotTemplateViolin("violin-umis", perCell.umis, "UMIs");
   plotTemplateViolin("violin-genes", perCell.genes, "Genes");
+  plotTemplateViolin("violin-mito", perCell.mito_percent, "Mito reads (%)", true);
 
   const rankData = [];
-  if (payload.barcodeRank5p) {{
+  if (payload.barcodeRank5p && payload.barcodeRank5p.is_true === null) {{
+    rankData.push({{
+      x: payload.barcodeRank5p.rank, y: payload.barcodeRank5p.count,
+      type: "scattergl", mode: "lines+markers", name: "Candidates",
+      marker: {{size: 3}}, line: {{color: "#526780", width: 3}},
+      hovertemplate: "Rank: %{{x:,.0f}}<br>Read counts: %{{y:,.0f}}<extra></extra>"
+    }});
+  }} else if (payload.barcodeRank5p) {{
     const rankMask = payload.barcodeRank5p.is_true || [];
     rankData.push({{
       x: payload.barcodeRank5p.rank,
       y: payload.barcodeRank5p.count.map((value, index) => rankMask[index] ? value : null),
       type: "scattergl",
-      mode: "lines",
+      mode: "lines+markers", marker: {{size: 3, color: "#1358A2"}},
       name: "TRUE",
       connectgaps: false,
       line: {{color: "#1358A2", width: 3, simplify: false}},
@@ -1577,7 +1889,7 @@ def build_html(args, payload, sections):
       x: payload.barcodeRank5p.rank,
       y: payload.barcodeRank5p.count.map((value, index) => rankMask[index] ? null : value),
       type: "scattergl",
-      mode: "lines",
+      mode: "lines+markers", marker: {{size: 3, color: "#DDDDDD"}},
       name: "NOISE",
       connectgaps: false,
       line: {{color: "#DDDDDD", width: 3, simplify: false}},
@@ -1649,9 +1961,13 @@ def build_html(args, payload, sections):
     }}
   }});
   const rankNote = document.getElementById("barcode-rank-note");
-  if (rankNote) {{
-    const truePoints = payload.barcodeRank5p ? payload.barcodeRank5p.true_points : 0;
-    const noisePoints = payload.barcodeRank5p ? payload.barcodeRank5p.noise_points : 0;
+  if (rankNote && !payload.barcodeRank5p) {{
+    rankNote.textContent = "5′ barcode counts unavailable.";
+  }} else if (rankNote && payload.barcodeRank5p.is_true === null) {{
+    rankNote.textContent = "5′ whitelist unavailable. All candidates are shown together.";
+  }} else if (rankNote) {{
+    const truePoints = payload.barcodeRank5p.true_points;
+    const noisePoints = payload.barcodeRank5p.noise_points;
     rankNote.textContent = `5' barcode ranks: TRUE ${{truePoints.toLocaleString()}}, NOISE ${{noisePoints.toLocaleString()}}.`;
   }}
 
@@ -1822,7 +2138,7 @@ def build_html(args, payload, sections):
   const meanReadsPerCell = sat.mean_reads_per_cell || [];
   const meanReadsPerCellLabels = sat.mean_reads_per_cell_labels || [];
   const saturationXAxis = {{title: {{text: "Mean Reads per Cell", font: {{size: 12}}}}, tickformat: "~s"}};
-  const saturationHover = "Mean reads per cell %{{customdata}}<br>y=%{{y}}<extra></extra>";
+  const saturationHover = "Mean reads per cell %{{customdata}}<br>Median %{{y:,.1f}}<extra></extra>";
   plotIf("saturation-genes", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: sat.genes_per_cell || [], type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationHover}}], {{
     height: 400,
     title: {{text: "Median Genes per Cell", font: {{size: 14}}}},
@@ -1835,11 +2151,11 @@ def build_html(args, payload, sections):
     xaxis: saturationXAxis,
     yaxis: {{title: {{text: "Median UMI Counts per Cell"}}}}
   }});
-  plotIf("saturation-rate", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: (sat.saturation || []).map(v => v * 100), type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationHover}}], {{
+  plotIf("saturation-rate", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: (sat.saturation || []).map(v => v * 100), type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: "Mean reads per cell %{{customdata}}<br>Saturation %{{y:.2f}}%<extra></extra>"}}], {{
     height: 400,
     title: {{text: "Sequencing saturation", font: {{size: 14}}}},
     xaxis: saturationXAxis,
-    yaxis: {{title: {{text: "Sequencing Saturation"}}, range: [0, 100]}}
+    yaxis: {{title: {{text: "Sequencing saturation (%)"}}, ticksuffix: "%", range: [0, 100]}}
   }});
 </script>
 """
@@ -1858,11 +2174,25 @@ def main():
     qc_df = read_tsv(args.rna_qc_metrics_tsv)
     saturation_df = read_tsv(args.saturation_tsv)
     params = read_parameters(args.parameters_tsv)
+    skip_isoform = params.get("skip_isoform", "").lower() in {"1", "true", "yes"}
+    if skip_isoform:
+        # Ignore any transcript counts left in reused input tables.
+        excluded = {"Transcript assigned", "Unique isoforms"}
+        report_df = report_df[~report_df["Metric"].isin(excluded)]
+        qc_df = qc_df[~qc_df["Metric"].isin(excluded)]
     read_qc = safe_read_json(args.read_qc_json)
+    read_qc_values = read_qc_strip(read_qc)
+    if not valid_yield_curve(read_qc.get("yield_above_length", {})):
+        read_qc.pop("yield_above_length")
+        read_qc_values += (
+            '<p class="report-caption" role="status">The stored yield curve is inconsistent with '
+            'minimum read-length cutoffs. Regenerate the read QC summary from the full-length FASTQ.</p>'
+        )
     rna_clusters = rna_cluster_payload(args.rna_cluster_tsv)
     barnyard = barnyard_payload(
         args.barnyard_summary_tsv,
         args.barnyard_per_cell_tsv,
+        singlet_threshold=params.get("singlet_threshold"),
     )
 
     read_summary_rows, total_reads = build_read_summary(report_df, qc_df, args.skip_glycine, args.glycine_stats)
@@ -1882,21 +2212,30 @@ def main():
         },
     ])
 
-    summary = summary_rows(report_df, qc_df)
+    if per_cell["mito_percent"]:
+        summary_violin_rows += summary_violin_cards([{"plot_id": "violin-mito"}])
+    summary = summary_rows(report_df, qc_df, per_cell)
     summary_card_rows = []
-    for source_label, display_label in [
-        ("Estimated cells", "Estimated number of cells"),
-        ("UMIs per cell (median)", "Median UMI counts per cell"),
-        ("Genes per cell (median)", "Median genes per cell"),
-        (MEAN_READS_PER_CELL_METRIC, "Mean reads per cell"),
+    for source_label, display_label, formatter in [
+        ("Estimated cells", "Estimated number of cells", format_integer),
+        ("UMIs per cell (median)", "Median UMI counts per cell", format_number),
+        ("Genes per cell (median)", "Median genes per cell", format_number),
+        (MEAN_READS_PER_CELL_METRIC, "Mean reads per cell", format_integer),
     ]:
-        value = next((row["Value"] for row in summary if row["Metric"] == source_label), "NA")
+        value = formatter(metric(report_df, qc_df, source_label))
         summary_card_rows.append({"label": display_label, "value": value})
 
+    assignments = []
+    for row in read_summary_rows:
+        if row["Metric"] in {"Raw reads", "Clean reads"}:
+            continue
+        count = value_to_float(row["Read count"])
+        if count is not None and math.isfinite(count):
+            assignments.append((row["Metric"], count))
     payload = {
         "readSummary": {
-            "labels": [row["Metric"] for row in read_summary_rows if row["Metric"] not in {"Raw reads", "Clean reads"}],
-            "counts": [value_to_float(row["Read count"]) or 0 for row in read_summary_rows if row["Metric"] not in {"Raw reads", "Clean reads"}],
+            "labels": [label for label, _ in assignments],
+            "counts": [count for _, count in assignments],
         },
         "readQc": read_qc,
         "perCell": per_cell,
@@ -1910,91 +2249,111 @@ def main():
     if barnyard is not None:
         payload["barnyard"] = barnyard
 
+    mixed = args.barnyard_summary_tsv is not None or "singlet_threshold" in params
+    cell_def = "Distinct cell IDs in the final cell–UMI–gene table, before processed-matrix and species-specific filters. A cell may combine multiple barcodes."
+    input_def = ("Reads in the supplied full-length FASTQ. Glycine was skipped." if args.skip_glycine
+                 else "All input reads before Glycine filtering, including reads from all input FASTQ files.")
+    depth_def = "Input reads divided by estimated cells. This measures sequencing effort, including reads that never reach a cell."
+    umi_def = "Distinct corrected UMI sequences per cell on known genes. A sequence shared by multiple genes in one cell counts once."
+    genes_def = "Distinct known gene labels per cell. Missing labels and unannotated genomic intervals are excluded."
+    unique_def = "Distinct known gene labels across all final cells. A gene observed in multiple cells counts once. Also called Total genes detected."
+    isoform_def = "Distinct transcript IDs among transcript-assigned reads in final cells."
+    if params.get("feature_backend") == "ont":
+        isoform_def += " ONT mode counts assignments linked to reference transcripts."
+    full_def = ("Reads in the supplied full-length FASTQ." if args.skip_glycine else
+                "Downstream full-length FASTQ records, including rescued reads.")
+    if mixed and not args.skip_glycine:
+        full_def += " In mixed runs the Glycine log’s Full-length count takes precedence when available."
+    skip_note = ('<p class="report-caption">Isoform analysis was skipped. NA indicates an unmeasured result.</p>'
+                 if skip_isoform else "")
+    filtered_cells = sum(row["status"] == "unassigned" for row in rna_clusters)
+    fitted = any(row["status"] == "scanpy" for row in rna_clusters)
+    cluster_help = [
+        ("RNA clusters", "Leiden communities based on normalized gene expression, shown on a UMAP embedding. Cluster numbers identify groups and do not assign cell types."),
+        ("UMI count", "Sum of raw counts in the gene-expression matrix before normalization. A UMI shared by two genes contributes to each gene, while Summary counts that sequence once."),
+        ("Unassigned", "Cells with zero expression counts are excluded from model fitting and placed separately at the bottom for display."),
+    ] if fitted else [
+        ("Clustering unavailable", "The expression matrix did not support a fitted embedding. This can occur with fewer than four informative cells or insufficient variation. Placeholder coordinates and group labels are omitted."),
+    ]
+    n_cells = per_cell["total"]
+    sampling = (f"Violin plots show 20,000 of {n_cells:,} cells sampled at random. The table uses all cells."
+                if n_cells > 20000 else f"Violin plots summarize {n_cells:,} cells.")
+    cell_help = [
+        ("Estimated cells", cell_def),
+        ("Input reads", input_def),
+        (MEAN_READS_PER_CELL_METRIC, depth_def),
+        ("Mean cell-associated reads per cell", "Mean number of distinct read IDs observed per cell in the final table. The Reads violin shows this distribution."),
+        ("Mean UMI counts per cell", umi_def + " The mean includes cells with zero known-gene UMIs."),
+        ("UMIs per cell (median)", "Median of the same UMI counts across all final cells, including zero counts."),
+        ("Mean genes per cell", genes_def + " The mean includes cells with zero known genes."),
+        ("Genes per cell (median)", "Median of the same known-gene counts across all final cells, including zero counts."),
+        ("Unique genes", unique_def),
+        ("Unique isoforms", isoform_def),
+        ("Fraction reads in cells", "Distinct read IDs in the final cell table divided by Full length reads. The numerator includes reads without a known gene. Cell-assigned uses the earlier read-tag table and its percentage uses raw reads."),
+    ]
+    if per_cell["mito_percent"]:
+        cell_help.append(("Median mitochondrial reads", "Median across cells of mitochondrial gene records divided by distinct read IDs in each cell, expressed as a percentage."))
+    cell_help.append(("Violin plots", "Width shows cell density. The box shows the median and quartiles. The dashed line marks the mean. " + sampling))
     sections = {
-        "sample_title": pbmc_title_block(
-            "Summary",
-            "sample-information",
-            help_dl([
-                ("Estimated number of cells", "The number of barcodes identified as real cells in the sequencing data after barcode merging and cell calling."),
-                ("Median UMI counts per cell", "The median number of unique molecular identifiers detected per cell among all identified cells."),
-                ("Median genes per cell", "The median number of unique genes with detectable expression in each cell."),
-                ("Mean reads per cell", "The average sequencing depth per identified cell, calculated by dividing raw reads by the estimated number of cells."),
-            ]),
-        ),
+        "run_context": run_context(params, args.skip_glycine, mixed),
+        "sample_title": pbmc_title_block("Summary", "sample-information", help_dl([
+            ("Estimated number of cells", cell_def),
+            ("Median UMI counts per cell", umi_def + " The median includes zero counts."),
+            ("Median genes per cell", genes_def + " The median includes zero counts."),
+            ("Mean reads per cell", depth_def),
+            ("Run settings", "Expected cells guides barcode selection. Gene MAPQ is the minimum genome alignment quality used for gene assignment. Reference identifies the reference directory."),
+        ])),
         "summary_cards": pbmc_summary_cards(summary_card_rows),
-        "summary_bar": pbmc_section_bar(
-            "Summary",
-            "sumary-detail",
-            help_dl([
-                ("Left", "Core run-level summary values calculated from the final cell set."),
-                ("Right", "Per-cell read, UMI, and gene distributions drawn from per-cell QC outputs."),
-            ]),
-            width_px=190,
-        ),
-        "summary_rows": pbmc_metric_rows(summary),
+        "summary_bar": pbmc_section_bar("Summary", "summary-detail", help_dl(cell_help)),
+        "summary_rows": pbmc_metric_rows(summary) + skip_note,
         "summary_violin_plots": summary_violin_rows,
-        "read_qc_bar": pbmc_section_bar(
-            "Read QC",
-            "read-qc-detail",
-            help_dl([
-                ("Read quality", "Distribution of per-read mean base quality scores."),
-                ("Read length", "Distribution of full-length read lengths."),
-                ("Base yield above read length", "Total retained bases after applying each minimum read-length cutoff."),
-            ]),
-            width_px=180,
-        ),
-        "beads_bar": pbmc_section_bar(
-            "Beads to cells",
-            "bead-detail",
-            help_dl([
-                ("Left", "Barcode rank plot showing abundance-ranked corrected 5' barcodes."),
-                ("Right", "Distribution of the number of unique corrected barcodes associated with each final cell."),
-            ]),
-            width_px=230,
-        ),
-        "rna_cluster_bar": pbmc_section_bar(
-            "RNA Cluster Analysis",
-            "rna-cluster-detail",
-            help_dl([
-                ("RNA clusters", "Leiden communities calculated from normalized gene-expression profiles and displayed on a Scanpy UMAP embedding."),
-                ("UMI count", "The same UMAP embedding colored by each cell's raw total UMI count."),
-                ("Unassigned", "Final cells with zero detected gene-expression UMIs are retained in the report but excluded from Scanpy model fitting."),
-            ]),
-            width_px=300,
-        ),
-        "sequencing_bar": pbmc_section_bar(
-            "Sequencing",
-            "sequence-detail",
-            help_dl([
-                ("Raw reads", "Total reads in --fastq when Glycine runs, or in --full-length-fastq when Glycine is skipped. This is the denominator for every percentage in the table."),
-                ("Clean reads", "Input reads retained after glycine filtering when enabled; otherwise equal to full-length reads."),
-                ("Full length", "Reads retained as full-length cDNA reads before downstream cell assignment."),
-                ("Barcode-valid / Cell-assigned / Gene assigned / Transcript assigned", "Read counts carried through barcode correction, cell assignment, gene assignment, and transcript assignment."),
-            ]),
-            width_px=180,
-        ),
-        "read_summary_rows": pbmc_metric_rows_3col(read_summary_rows),
-        "mapping_bar": pbmc_section_bar(
-            "Mapping & Annotation",
-            "mapping-detail",
-            help_dl([
-                ("Aligned BAM reads / total reads", "Fraction of total reads that are present in the aligned BAM output."),
-                ("Unmapped / total reads", "Fraction of total reads that remain unmapped."),
-                ("Unique genes / Unique isoforms", "Numbers of unique genes and isoforms detected in the final outputs."),
-            ]),
-            width_px=320,
-        ),
-        "mapping_rows": pbmc_metric_rows(mapping_rows(report_df, qc_df, total_reads)),
-        "saturation_bar": pbmc_section_bar(
-            "Saturation",
-            "saturation-detail",
-            help_dl([
-                ("Median genes per cell", "Downsampling preview of median genes per cell using the same known-gene definition as the summary metric."),
-                ("Median UMI counts per cell", "Downsampling preview of median UMI counts per cell."),
-                ("Sequencing saturation", "Estimated saturation as sequencing depth increases."),
-            ]),
-            width_px=190,
-        ),
+        "sampling_note": sampling,
+        "read_qc_bar": pbmc_section_bar("Read QC", "read-qc-detail", help_dl([
+            ("Read quality", "For each full-length read, the mean base error probability is converted to a Phred score. For reads at least 100 bp long, the first and last 10 bases are excluded from quality scoring."),
+            ("Mean read quality", "Arithmetic mean of per-read Phred scores. Higher scores indicate lower estimated error probabilities."),
+            ("Median read quality", "Middle per-read Phred score when reads are ordered by quality."),
+            ("Read length", "Full-length FASTQ records before barcode trimming. The histogram ends at the larger of 0.5 kb and the 99.5th percentile. Longer reads share the last bin."),
+            ("Mean read length", "Total bases divided by the number of full-length FASTQ records. Length statistics use the full distribution in base pairs."),
+            ("Median read length", "The 50th percentile of read lengths. Each read has equal weight."),
+            ("N50", "Read length reached when reads are ordered from longest to shortest and their cumulative bases reach half the total yield."),
+            ("Base yield above read length", "Total gigabases in reads at least as long as the selected cutoff in kilobases. Reads at the same length are counted together."),
+        ])),
+        "read_qc_values": read_qc_values,
+        "beads_bar": pbmc_section_bar("Beads to cells", "bead-detail", help_dl([
+            ("RNA Barcode Rank Plot", "High-quality 5′ barcode candidates ranked by read count before correction. Both axes use logarithmic scales. Above 20,000 ranks, points are sampled on a log scale and totals use all candidates."),
+            ("TRUE and NOISE", "TRUE indicates membership in the sample 5′ whitelist. NOISE marks other candidates. These labels describe barcodes and do not classify cells."),
+            ("Bead Count Distribution", "Each bar counts upstream cell IDs grouped with that many distinct barcode sequences. This estimates bead multiplicity from the barcode-to-cell map. The final QC table can contain fewer cells."),
+        ])),
+        "rna_cluster_bar": pbmc_section_bar("RNA Cluster Analysis", "rna-cluster-detail", help_dl(cluster_help)),
+        "has_embedding": fitted,
+        "cluster_note": (f"{filtered_cells:,} zero-count cells appear separately below the embedding."
+                         if fitted and filtered_cells else ""),
+        "sequencing_bar": pbmc_section_bar("Sequencing", "sequence-detail", help_dl([
+            ("Raw reads", input_def + " All percentages in the sequencing table use this denominator."),
+            ("Clean reads", "Raw reads remaining after subtracting length and quality filter counts. When Glycine is skipped, this equals Full length."),
+            ("Full length", full_def),
+            ("Barcode-valid", "Reads with a valid 3′ or 5′ barcode after correction. Either end is sufficient. A read valid at both ends counts once, even before UMI and cell checks."),
+            ("Cell-assigned", "Distinct read IDs with a cell assignment and a usable UMI in the read-tag table. Further processing can remove some of these reads."),
+            ("Gene assigned", "Distinct read IDs in the final cell table with a known gene. Missing gene labels and genomic interval placeholders are excluded."),
+            ("Transcript assigned", "Distinct read IDs in the final cell table with an Assigned transcript record and a non-NA transcript ID. Gene and transcript assignments are evaluated independently."),
+            ("Exported percentages", "In the report metrics TSV, percentages for Barcode-valid, Cell-assigned, Gene assigned and Transcript assigned use Full length reads as their denominator."),
+        ])),
+        "read_summary_rows": pbmc_metric_rows_3col(read_summary_rows) + skip_note,
+        "barcode_detail": barcode_validity_section(args.barcode_validity_tsv),
+        "mapping_bar": pbmc_section_bar("Mapping & Annotation", "mapping-detail", help_dl([
+            ("Aligned BAM reads / total reads", "Distinct read IDs with at least one mapped alignment in the genome BAM divided by all input reads. A read with multiple alignments counts once."),
+            ("Unmapped / total reads", "Unmapped BAM records divided by all input reads. Reads removed before alignment contribute to neither mapping count, so the two percentages can sum to less than 100%."),
+            ("Unique genes", unique_def),
+            ("Unique isoforms", isoform_def),
+        ])),
+        "mapping_rows": pbmc_metric_rows(mapping_rows(report_df, qc_df, total_reads)) + skip_note,
+        "saturation_value": saturation_label(payload["saturation"]),
+        "saturation_bar": pbmc_section_bar("Saturation", "saturation-detail", help_dl([
+            ("Mean reads per cell", "Full-depth input reads per estimated cell multiplied by the sampling fraction. Subsampling uses rows from the final cell table."),
+            ("Median genes per cell", "Median known-gene count among cells represented at this depth. A represented cell with no known gene contributes zero."),
+            ("Median UMI counts per cell", "Median distinct UMI sequences per represented cell across all sampled rows, including unannotated regions. The full-depth value can differ from Summary, which uses known genes only."),
+            ("Sequencing saturation", "100 × (1 − distinct gene–cell–UMI combinations / sampled rows). This percentage measures how often sampled rows repeat a combination. It does not measure the fraction of all possible genes detected."),
+        ])),
     }
     if barnyard is not None:
         sections["barnyard_section"] = barnyard_report_section(barnyard)

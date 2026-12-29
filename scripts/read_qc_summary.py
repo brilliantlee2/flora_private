@@ -39,17 +39,18 @@ def fastq_iter(path):
             yield seq, qual
 
 
-def sampled_curve_from_lengths(lengths_sorted_desc, curve_points):
-    cumulative = np.cumsum(lengths_sorted_desc, dtype=np.int64)
-    total = int(cumulative[-1])
-    if len(lengths_sorted_desc) <= curve_points:
-        idx = np.arange(len(lengths_sorted_desc), dtype=int)
-    else:
-        idx = np.linspace(0, len(lengths_sorted_desc) - 1, num=curve_points, dtype=int)
-        idx = np.unique(idx)
-    x_bp = lengths_sorted_desc[idx]
-    y_gb = (total - np.where(idx > 0, cumulative[idx - 1], 0)) / 1e9
-    return x_bp, y_gb
+def sampled_curve_from_lengths(lengths_sorted_desc, curve_points, cumulative=None):
+    if not len(lengths_sorted_desc) or curve_points <= 0:
+        return lengths_sorted_desc[:0], np.empty(0)
+    if cumulative is None:
+        cumulative = np.cumsum(lengths_sorted_desc, dtype=np.int64)
+    # The last read in each equal-length group includes all bases at that cutoff.
+    changes = np.flatnonzero(lengths_sorted_desc[:-1] != lengths_sorted_desc[1:])
+    ends = np.append(changes, len(lengths_sorted_desc) - 1)
+    if len(ends) > curve_points:
+        indices = np.arange(curve_points) * (len(ends) - 1) // max(curve_points - 1, 1)
+        ends = ends[indices]
+    return lengths_sorted_desc[ends], cumulative[ends] / 1e9
 
 
 def get_mean_quality_score(quality_scores, trim_quality_length=READ_QUALITY_TRIM_LENGTH):
@@ -122,8 +123,8 @@ def main():
         len_centers = ((len_edges[:-1] + len_edges[1:]) / 2.0).tolist()
 
         sorted_lengths_desc = np.sort(lengths_np)[::-1]
-        x_bp, y_gb = sampled_curve_from_lengths(sorted_lengths_desc, args.curve_points)
         cumulative = np.cumsum(sorted_lengths_desc, dtype=np.int64)
+        x_bp, y_gb = sampled_curve_from_lengths(sorted_lengths_desc, args.curve_points, cumulative)
         n50_idx = int(np.searchsorted(cumulative, total_bases / 2.0, side="left"))
         n50_bp = int(sorted_lengths_desc[min(n50_idx, len(sorted_lengths_desc) - 1)])
 

@@ -338,34 +338,27 @@ fn yield_curve_length_counts(
     total_bases: usize,
     curve_points: usize,
 ) -> (Vec<f64>, Vec<f64>, usize) {
-    let n = lengths.iter().map(|(_, count)| *count).sum::<usize>();
-    let points = curve_points.max(1).min(n);
+    // Sample distinct cutoffs, but accumulate every length group before emitting
+    // its point so the threshold includes all reads of exactly that length.
+    let points = curve_points.min(lengths.len());
+    let mut sample_indices = (0..points)
+        .map(|i| i * (lengths.len() - 1) / (points - 1).max(1))
+        .peekable();
+    let mut x = Vec::with_capacity(points);
+    let mut y = Vec::with_capacity(points);
     let mut cumulative = 0usize;
     let mut n50_bp = lengths[0].0 as usize;
     let half = total_bases.div_ceil(2);
-    for &(length, count) in lengths.iter().rev() {
+    for (index, &(length, count)) in lengths.iter().rev().enumerate() {
         let bases = length as usize * count;
         if cumulative < half && cumulative + bases >= half {
             n50_bp = length as usize;
         }
         cumulative += bases;
-    }
-    let mut x = Vec::new();
-    let mut y = Vec::new();
-    let mut last = None;
-    for point in 0..points {
-        let idx = if points == 1 {
-            0
-        } else {
-            point * (n - 1) / (points - 1)
-        };
-        if last == Some(idx) {
-            continue;
+        if sample_indices.next_if_eq(&index).is_some() {
+            x.push(length as f64 / 1000.0);
+            y.push(cumulative as f64 / 1e9);
         }
-        last = Some(idx);
-        let (length, bases_before) = descending_length_at(lengths, idx);
-        x.push(length as f64 / 1000.0);
-        y.push((total_bases - bases_before) as f64 / 1e9);
     }
     (x, y, n50_bp)
 }
@@ -412,23 +405,35 @@ fn value_at_rank(values: &[(u32, usize)], rank: usize) -> u32 {
     values.last().map(|(value, _)| *value).unwrap_or(0)
 }
 
-fn descending_length_at(values: &[(u32, usize)], rank: usize) -> (u32, usize) {
-    let mut seen = 0usize;
-    let mut bases_before = 0usize;
-    for &(value, count) in values.iter().rev() {
-        if rank < seen + count {
-            bases_before += (rank - seen) * value as usize;
-            return (value, bases_before);
-        }
-        seen += count;
-        bases_before += count * value as usize;
-    }
-    (values[0].0, bases_before)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yield_counts_all_bases_at_or_above_each_distinct_length() {
+        let lengths = [(1000, 1), (2000, 2), (3000, 1)];
+        let (x, y, n50) = yield_curve_length_counts(&lengths, 8000, 300);
+        assert_eq!(x, [3.0, 2.0, 1.0]);
+        assert_eq!(y, [3e-6, 7e-6, 8e-6]);
+        assert_eq!(n50, 2000);
+
+        let (x, y, _) = yield_curve_length_counts(&[(202, 40)], 8080, 300);
+        assert_eq!(x, [0.202]);
+        assert_eq!(y, [8080.0 / 1e9]);
+    }
+
+    #[test]
+    fn yield_sampling_preserves_endpoints_and_unsampled_bases() {
+        let lengths = [(1000, 1), (2000, 2), (3000, 1), (4000, 1)];
+        let (x, y, n50) = yield_curve_length_counts(&lengths, 12000, 3);
+        assert_eq!(x, [4.0, 3.0, 1.0]);
+        assert_eq!(y, [4e-6, 7e-6, 12e-6]);
+        assert_eq!(n50, 3000);
+        assert_eq!(
+            yield_curve_length_counts(&lengths, 12000, 0),
+            (vec![], vec![], 3000)
+        );
+    }
 
     #[test]
     fn merged_payload_matches_single_pass() {
