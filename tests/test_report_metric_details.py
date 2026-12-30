@@ -155,16 +155,25 @@ class ReportDetails(unittest.TestCase):
         self.assertNotIn("Regenerate the read QC summary", body)
         self.assertEqual(data["readQc"]["yield_above_length"]["x_kb"], [2])
 
-    def test_run_parameters_do_not_leak_paths(self):
-        body, _ = self.render(custom={"parameters-tsv": "Parameter\tValue\nref_dir\t/private/root/demo<ref>\n"})
-        self.assertNotIn("/private/root", body)
-        self.assertIn("demo&lt;ref&gt;", body)
+    def test_summary_omits_run_settings_and_reference_paths(self):
+        body, _ = self.render("light", custom={
+            "parameters-tsv": "Parameter\tValue\nref_dir\t/private/root/GRCh38_GRCm39\n"
+                              "feature_backend\tont\ngene_assign_mapq\t30\nexp_cells\t2000\n"
+                              "singlet_threshold\t0.9\n",
+        })
+        for text in ["run-context", "Run settings", "Mixed species", "/private/root",
+                     "GRCh38_GRCm39", "ONT assignment", "Gene MAPQ", "Expected cells", "Glycine enabled"]:
+            self.assertNotIn(text, body)
+        self.assertIn("Median genes per cell", body)
+        self.assertIn("before Glycine filtering", body)
 
     def test_per_end_counts_and_example_banner_are_omitted(self):
         body, data = self.render(barcode=True, custom={
             "parameters-tsv": "Parameter\tValue\nexample_data\tsynthetic\nref_dir\t/example/GRCh38\n"
         })
-        self.assertIn("Reference GRCh38", body)
+        self.assertNotIn("Reference GRCh38", body)
+        self.assertNotIn("Single species", body)
+        self.assertNotIn("Supplied full-length reads", body)
         self.assertIn("Barcode-valid", data["readSummary"]["labels"])
         for text in ["Synthetic example", "simulated counts and coordinates", "Barcode validity by end",
                      "3′ only", "5′ only", "Both ends", "Neither end", "exactly one valid end"]:

@@ -1148,23 +1148,6 @@ def saturation_label(saturation):
     return f'<div class="depth-stat">{label} <strong>{format_percent(rate)}</strong></div>'
 
 
-def run_context(params, skip_glycine, mixed):
-    # Do not expose absolute paths or command-line arguments in shared reports.
-    parts = ["Mixed species" if mixed else "Single species"]
-    ref = params.get("ref_dir") or str(Path(params.get("gene_fasta", "")).parent)
-    if Path(ref).name:
-        parts.append("Reference " + Path(ref).name)
-    if params.get("feature_backend"):
-        parts.append(params["feature_backend"].upper() + " assignment")
-    if params.get("gene_assign_mapq"):
-        parts.append("Gene MAPQ ≥ " + params["gene_assign_mapq"])
-    if params.get("exp_cells"):
-        parts.append("Expected cells " + format_integer(params["exp_cells"]))
-    parts.append("Supplied full-length reads" if skip_glycine else "Glycine enabled")
-    labels = "".join(f"<span>{html.escape(item)}</span>" for item in parts)
-    return f'<div class="run-context">{labels}</div>'
-
-
 def violin_data_uri(values, color, title, ylabel):
     series = pd.to_numeric(pd.Series(values, dtype=float), errors="coerce")
     series = series[series.notna()]
@@ -1424,11 +1407,6 @@ def new_report_markup(sections, show_saturation=False):
     min-width: 0;
   }}
   .empty-plot {{ color: var(--text-muted); }}
-  .run-context {{
-    display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 0;
-    color: #47596e; margin: .35rem 0 1rem; line-height: 1.35; font-size: .82rem;
-  }}
-  .run-context span + span {{ border-left: 1px solid #becbd9; padding-left: .8rem; margin-left: .8rem; }}
   .report-caption {{
     color: #52657b; font-size: .87rem; line-height: 1.55; margin: .65rem 0 .9rem;
   }}
@@ -1489,7 +1467,6 @@ def new_report_markup(sections, show_saturation=False):
     <section class="summary-section report-section" data-library-content="gene-expression">
       {sections["sample_title"]}
       <div class="summary-cards">{sections["summary_cards"]}</div>
-      {sections.get("run_context", "")}
     </section>
 
     <section class="section-card report-section" data-library-content="gene-expression">
@@ -2265,13 +2242,11 @@ def main():
         cell_help.append(("Median mitochondrial reads", "Median across cells of mitochondrial gene records divided by distinct read IDs in each cell, expressed as a percentage."))
     cell_help.append(("Violin plots", "Width shows cell density. The box shows the median and quartiles. The dashed line marks the mean. " + sampling))
     sections = {
-        "run_context": run_context(params, args.skip_glycine, mixed),
         "sample_title": pbmc_title_block("Summary", "sample-information", help_dl([
             ("Estimated number of cells", cell_def),
             ("Median UMI counts per cell", umi_def + " The median includes zero counts."),
             ("Median genes per cell", genes_def + " The median includes zero counts."),
             ("Mean reads per cell", depth_def),
-            ("Run settings", "Expected cells guides barcode selection. Gene MAPQ is the minimum genome alignment quality used for gene assignment. Reference identifies the reference directory."),
         ])),
         "summary_cards": pbmc_summary_cards(summary_card_rows),
         "summary_bar": pbmc_section_bar("Summary", "summary-detail", help_dl(cell_help)),
