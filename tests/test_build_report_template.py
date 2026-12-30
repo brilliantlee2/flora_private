@@ -929,6 +929,21 @@ class ReportTemplateContractTests(unittest.TestCase):
             ],
         )
 
+    def test_zero_raw_denominator_and_full_length_from_rna_qc(self):
+        qc = pd.DataFrame({"Metric": ["Input reads", "Full length reads"], "Value": [0, 0]})
+        rows, total = self.build_report.build_read_summary(pd.DataFrame(), qc, True, None)
+        self.assertEqual(total, 0)
+        self.assertTrue(all(row["Percent"] == "NA" for row in rows))
+        self.assertEqual(rows[2]["Read count"], "0")
+
+    def test_sample_id_cannot_expand_template_markers(self):
+        sample_id = "S__REPORT_BODY____PLOTLY_LOADER__"
+        rendered = self.build_report.build_html(
+            SimpleNamespace(sample_id=sample_id), self.minimal_payload(), self.report_sections()
+        )
+        self.assertTrue(f"<title>{sample_id} Summary Report</title>" in rendered)
+        self.assertEqual(rendered.count('id="report-language"'), 1)
+
     def test_clean_reads_uses_raw_fastq_count_when_it_differs_from_glycine_total(self):
         report_df = pd.DataFrame(
             [

@@ -24,6 +24,7 @@
   "Unique isoforms": "检出的转录本异构体数",
   "Violin plots": "小提琴图",
   "Read QC": "读段质控",
+  "No full-length reads were available for read QC.": "没有可用于读段质控的全长读段。",
   "Read quality": "读段质量",
   "Read length": "读段长度",
   "Mean read quality": "平均读段质量",

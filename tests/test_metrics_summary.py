@@ -132,6 +132,8 @@ class MetricsSummaryTests(unittest.TestCase):
             self.assertEqual(values["N50(b)"], "1500")
             self.assertEqual(values["Mean reads per cell"], "500.0")
             self.assertEqual(values["Clean reads"], "850")
+            # As in the HTML report, the raw FASTQ count wins if Glycine's total differs.
+            self.assertEqual(module.clean_reads({"Input reads": 1010}, glycine, skip_glycine=False), 860)
             self.assertEqual(values["Sequencing saturation"], "0.4")
             self.assertNotIn("Aligned BAM reads / total reads", values)
             self.assertNotIn("Unmapped / total reads", values)
@@ -157,6 +159,43 @@ class MetricsSummaryTests(unittest.TestCase):
                     headers, data = workbook_rows(output)
                     values = dict(zip(headers, data))
                     self.assertEqual((values["Mapping rate"], values["Unmapped rate"]), expected)
+
+    def test_alignment_counts_cannot_be_percentages(self):
+        module = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rna_qc.tsv"
+            for mapped, unmapped in [("100%", "0%"), ("100%", "2"), ("3", "0%"), ("90%", "10%")]:
+                with self.subTest(mapped=mapped, unmapped=unmapped):
+                    path.write_text(f"Metric\tValue\nMapped\t{mapped}\nUnmapped\t{unmapped}\n")
+                    metrics = module.load_rna_metrics(path)
+                    rows = module.metric_rows("sample", "GRCh38", {}, metrics, None, None)
+                    values = {label: value for label, value, *_ in rows}
+                    self.assertIsNone(values["Mapping rate"])
+                    self.assertIsNone(values["Unmapped rate"])
+
+    def test_empty_read_set_and_missing_yield_do_not_report_zero_qc(self):
+        module = load_module()
+        for n_reads, yield_data in [(0, {"n50_bp": 0}), (1, None)]:
+            with self.subTest(n_reads=n_reads):
+                quality = {"mean": 0, "median": 0}
+                length = {"mean": 100 * n_reads, "median": 100 * n_reads}
+                qc = {"n_reads": n_reads, "quality": quality, "length": length, "yield_above_length": yield_data}
+                rows = module.metric_rows("sample", "GRCh38", qc, {}, None, None)
+                values = {label: value for label, value, *_ in rows}
+                self.assertIsNone(values["N50(b)"])
+                for label in ("Mean read quality", "Median read quality"):
+                    self.assertEqual(values[label], 0 if n_reads else None)
+                for label in ("Mean read length (b)", "Median read length(b)"):
+                    self.assertEqual(values[label], 100 if n_reads else None)
+
+    def test_saturation_uses_deepest_valid_observation(self):
+        module = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "saturation.tsv"
+            for invalid in ("1\t", "1\tNA", "1\t-0.1", "1\t1.1", "1.1\t0.9"):
+                with self.subTest(invalid=invalid):
+                    path.write_text(f"fraction\tsaturation\n0.5\t0.4\n{invalid}\n")
+                    self.assertEqual(module.full_depth_saturation(path), 0.4)
 
     def test_skip_glycine_sets_clean_reads_to_full_length(self):
         module = load_module()

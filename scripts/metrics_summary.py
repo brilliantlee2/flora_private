@@ -27,7 +27,7 @@ def parse_args():
 
 
 def parse_number(value):
-    text = str(value or "").strip().replace(",", "")
+    text = str(value if value is not None else "").strip().replace(",", "")
     if not text:
         return None
     is_percent = text.endswith("%")
@@ -40,14 +40,23 @@ def parse_number(value):
     return number / 100.0 if is_percent else number
 
 
-def load_rna_metrics(path):
+def metric_values(rows):
+    """Use identical count and percentage parsing in the HTML and workbook."""
     values = {}
-    with path.open(encoding="utf-8", errors="replace", newline="") as handle:
-        for row in csv.DictReader(handle, delimiter="\t"):
-            metric = (row.get("Metric") or "").strip()
-            if metric:
-                values[metric] = parse_number(row.get("Value"))
+    for row in rows:
+        metric = str(row.get("Metric") or "").strip()
+        if not metric:
+            continue
+        value = row.get("Value")
+        if metric in ("Mapped", "Unmapped") and str(value).strip().endswith("%"):
+            value = None
+        values[metric] = parse_number(value)
     return values
+
+
+def load_rna_metrics(path):
+    with path.open(encoding="utf-8", errors="replace", newline="") as handle:
+        return metric_values(csv.DictReader(handle, delimiter="\t"))
 
 
 def parse_glycine_counts(path):
@@ -87,7 +96,10 @@ def clean_reads(metrics, glycine_stats, skip_glycine):
     if glycine_stats is None:
         raise ValueError("--glycine-stats is required unless --skip-glycine is set")
     counts = parse_glycine_counts(Path(glycine_stats))
-    return max(0, counts["Total"] - counts["Length-filtered"] - counts["QC-filtered"])
+    raw = metrics.get("Input reads")
+    if raw is None:
+        raw = counts["Total"]
+    return max(0, raw - counts["Length-filtered"] - counts["QC-filtered"])
 
 
 def full_depth_saturation(path):
@@ -97,7 +109,8 @@ def full_depth_saturation(path):
         for row in csv.DictReader(handle, delimiter="\t"):
             fraction = parse_number(row.get("fraction"))
             saturation = parse_number(row.get("saturation"))
-            if fraction is not None and saturation is not None and fraction >= best_fraction:
+            if (fraction is not None and 0 <= fraction <= 1 and fraction >= best_fraction
+                    and saturation is not None and 0 <= saturation <= 1):
                 best_fraction = fraction
                 best_value = saturation
     return best_value
@@ -118,10 +131,18 @@ def mapping_rates(mapped, unmapped):
     return total, ratio(mapped, total), ratio(unmapped, total)
 
 
+def read_qc_sections(read_qc):
+    # Both QC generators write placeholder zeros for an empty FASTQ.
+    if not isinstance(read_qc, dict) or read_qc.get("n_reads") == 0:
+        return {}, {}, {}
+    return tuple(
+        section if isinstance(section, dict) else {}
+        for section in (read_qc.get(key) for key in ("quality", "length", "yield_above_length"))
+    )
+
+
 def metric_rows(sample_id, species, read_qc, metrics, saturation, clean_count):
-    quality = read_qc.get("quality", {})
-    length = read_qc.get("length", {})
-    yield_data = read_qc.get("yield_above_length", {})
+    quality, length, yield_data = read_qc_sections(read_qc)
     raw_reads = metrics.get("Input reads")
     _, mapping_rate, unmapped_rate = mapping_rates(metrics.get("Mapped"), metrics.get("Unmapped"))
     rows = [

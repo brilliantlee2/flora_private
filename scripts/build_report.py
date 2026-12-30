@@ -16,6 +16,8 @@ import tempfile
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
+from importlib.machinery import PathFinder
+from importlib.util import module_from_spec
 from pathlib import Path
 
 import pandas as pd
@@ -88,6 +90,19 @@ PARAMETER_DISPLAY_ORDER = [
     "cluster_threads",
     "exp_cells",
 ]
+
+
+def load_metrics_summary():
+    # Source and standalone .pyc releases are siblings, even with PYTHONSAFEPATH.
+    spec = PathFinder.find_spec("metrics_summary", [str(SCRIPT_DIR)])
+    if spec is None:
+        raise ImportError(f"Missing metrics_summary in {SCRIPT_DIR}")
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+metrics_summary = load_metrics_summary()
 
 
 def parse_args():
@@ -531,7 +546,8 @@ def build_read_summary(report_df, qc_df, skip_glycine, glycine_stats):
     if raw_reads is None:
         raw_reads = clean_reads or full_length
 
-    rows = [{"Metric": "Raw reads", "Read count": format_number(raw_reads), "Percent": "100.00%"}]
+    rows = [{"Metric": "Raw reads", "Read count": format_number(raw_reads),
+             "Percent": "100.00%" if raw_reads else "NA"}]
     if clean_reads is not None:
         clean_ratio = clean_reads / raw_reads if raw_reads else None
         rows.append({
@@ -541,7 +557,8 @@ def build_read_summary(report_df, qc_df, skip_glycine, glycine_stats):
         })
     denominator = raw_reads
     for label, metric_name in ordered:
-        count = metric(report_df, qc_df, metric_name, "Read assignment summary")
+        count = (full_length if metric_name == "Full length"
+                 else metric(report_df, qc_df, metric_name, "Read assignment summary"))
         percent = count / denominator if count is not None and denominator else None
         rows.append(
             {
@@ -962,6 +979,13 @@ def saturation_payload(df, mean_reads_per_cell):
     full_depth = Decimal(str(mean_reads_per_cell))
     depths = [float(fraction * full_depth) for fraction in fractions]
     payload = {col: df[col].tolist() for col in df.columns}
+    # TSV missing values are empty strings. Keep gaps explicit so JavaScript
+    # cannot turn them into a measured zero when scaling to percent.
+    for key in ("genes_per_cell", "umis_per_cell", "saturation"):
+        if key in payload:
+            values = map(metrics_summary.parse_number, payload[key])
+            upper = 1 if key == "saturation" else JS_MAX_SAFE_INTEGER
+            payload[key] = [v if v is not None and 0 <= v <= upper else None for v in values]
     payload["mean_reads_per_cell"] = depths
     payload["mean_reads_per_cell_labels"] = [format_integer(depth) for depth in depths]
     return payload
@@ -1061,16 +1085,13 @@ def summary_rows(report_df, qc_df, per_cell):
 
 
 def mapping_summary(report_df, qc_df):
-    if __package__:
-        from .metrics_summary import mapping_rates
-    else:
-        from metrics_summary import mapping_rates
-
-    # Use the same RNA QC counts as the workbook. Older reports may only
-    # provide the alignment counts in the report metrics table.
-    mapped = metric(qc_df, report_df, "Mapped")
-    unmapped = metric(qc_df, report_df, "Unmapped")
-    total, mapping_rate, unmapped_rate = mapping_rates(mapped, unmapped)
+    # Legacy exports may have both counts only in the report TSV. Never
+    # combine one count from each source if the RNA QC pair is incomplete.
+    counts = metrics_summary.metric_values(qc_df.to_dict("records"))
+    if "Mapped" not in counts and "Unmapped" not in counts:
+        counts = metrics_summary.metric_values(report_df.to_dict("records"))
+    mapped, unmapped = counts.get("Mapped"), counts.get("Unmapped")
+    total, mapping_rate, unmapped_rate = metrics_summary.mapping_rates(mapped, unmapped)
     mapped_percent = format_percent(mapping_rate)
     unmapped_percent = format_percent(unmapped_rate)
     rows = [
@@ -1127,17 +1148,20 @@ def metric_strip(items):
 
 def valid_yield_curve(curve):
     # Older summaries subtracted longer reads and could repeat a cutoff.
+    if not isinstance(curve, dict):
+        return False
     xs, ys = curve.get("x_kb", []), curve.get("y_gb", [])
-    if len(xs) != len(ys):
+    if not isinstance(xs, list) or not isinstance(ys, list) or len(xs) != len(ys):
+        return False
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0
+           for values in (xs, ys) for v in values):
         return False
     points = sorted(zip(xs, ys))
     return all(x1 < x2 and y1 >= y2 for (x1, y1), (x2, y2) in zip(points, points[1:]))
 
 
 def read_qc_strip(data):
-    quality = data.get("quality", {})
-    length = data.get("length", {})
-    yields = data.get("yield_above_length", {})
+    quality, length, yields = metrics_summary.read_qc_sections(data)
     return metric_strip([
         ("Mean read quality", format_number(quality.get("mean"))),
         ("Median read quality", format_number(quality.get("median"))),
@@ -1242,6 +1266,14 @@ class ReportTranslations(HTMLParser):
 
 
 def new_report_markup(sections, show_saturation=False):
+    read_qc_plots = """
+      <div class="report-grid three">
+        <div class="plot-panel"><div id="read-qc-quality" class="dynamic-plot"></div></div>
+        <div class="plot-panel"><div id="read-qc-length" class="dynamic-plot"></div></div>
+        <div class="plot-panel"><div id="read-qc-yield" class="dynamic-plot"></div></div>
+      </div>"""
+    if sections.get("empty_read_qc"):
+        read_qc_plots = '<p class="report-caption" role="status">No full-length reads were available for read QC.</p>'
     if sections.get("has_embedding", True):
         cluster_content = """
       <div class="report-grid two">
@@ -1549,11 +1581,7 @@ def new_report_markup(sections, show_saturation=False):
     <section class="section-card report-section" data-library-content="gene-expression">
       {sections["read_qc_bar"]}
       {sections.get("read_qc_values", "")}
-      <div class="report-grid three">
-        <div class="plot-panel"><div id="read-qc-quality" class="dynamic-plot"></div></div>
-        <div class="plot-panel"><div id="read-qc-length" class="dynamic-plot"></div></div>
-        <div class="plot-panel"><div id="read-qc-yield" class="dynamic-plot"></div></div>
-      </div>
+      {read_qc_plots}
     </section>
   </div>
 
@@ -1848,7 +1876,7 @@ def build_html(args, payload, sections):
       height: 360
     }}));
   }}
-  if (rq.yield_above_length) {{
+  if (rq.yield_above_length && rq.yield_above_length.x_kb?.length) {{
     const cutoffs = rq.yield_above_length.x_kb || [];
     plotIf("read-qc-yield", [{{
       x: cutoffs, y: rq.yield_above_length.y_gb || [], type: "scatter",
@@ -2215,18 +2243,20 @@ def build_html(args, payload, sections):
   const sat = payload.saturation || {{}};
   const meanReadsPerCell = sat.mean_reads_per_cell || [];
   const meanReadsPerCellLabels = sat.mean_reads_per_cell_labels || [];
+  const saturationPercent = (sat.saturation || []).map(v => Number.isFinite(v) ? v * 100 : null);
+  const curveMode = values => values?.length > 1 && values.every(Number.isFinite) ? "lines" : "lines+markers";
   const saturationXAxis = {{title: {{text: tr("Mean Reads per Cell", "每个细胞的平均读段数"), font: {{size: 12}}}}, tickformat: "~s"}};
   const saturationHover = tr(
     "Mean reads per cell %{{customdata}}<br>Median %{{y:,.1f}}<extra></extra>",
     "每个细胞的平均读段数：%{{customdata}}<br>中位数：%{{y:,.1f}}<extra></extra>"
   );
-  plotIf("saturation-genes", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: sat.genes_per_cell || [], type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationHover}}], {{
+  plotIf("saturation-genes", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: sat.genes_per_cell || [], type: "scatter", mode: curveMode(sat.genes_per_cell), line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationHover}}], {{
     height: 400,
     title: {{text: tr("Median Genes per Cell", "每个细胞的基因数中位数"), font: {{size: 14}}}},
     xaxis: saturationXAxis,
     yaxis: {{title: {{text: tr("Median Genes per Cell", "每个细胞的基因数中位数"), standoff: 0}}}}
   }});
-  plotIf("saturation-umis", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: sat.umis_per_cell || [], type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationHover}}], {{
+  plotIf("saturation-umis", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: sat.umis_per_cell || [], type: "scatter", mode: curveMode(sat.umis_per_cell), line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationHover}}], {{
     height: 400,
     title: {{text: tr("Median UMI counts per cell", "每个细胞的 UMI 数中位数"), font: {{size: 14}}}},
     xaxis: saturationXAxis,
@@ -2236,7 +2266,7 @@ def build_html(args, payload, sections):
     "Mean reads per cell %{{customdata}}<br>Saturation %{{y:.2f}}%<extra></extra>",
     "每个细胞的平均读段数：%{{customdata}}<br>饱和度：%{{y:.2f}}%<extra></extra>"
   );
-  plotIf("saturation-rate", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: (sat.saturation || []).map(v => v * 100), type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationRateHover}}], {{
+  plotIf("saturation-rate", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: saturationPercent, type: "scatter", mode: curveMode(saturationPercent), line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationRateHover}}], {{
     height: 400,
     title: {{text: tr("Sequencing saturation", "测序饱和度"), font: {{size: 14}}}},
     xaxis: saturationXAxis,
@@ -2246,12 +2276,13 @@ def build_html(args, payload, sections):
   renderPlots();
 </script>
 """
-    return (
-        template
-        .replace("__SAMPLE__", html.escape(args.sample_id))
-        .replace("__PLOTLY_LOADER__", embedded_plotly_loader())
-        .replace("__REPORT_BODY__", report_body)
-    )
+    # Replace template markers once, without reinterpreting user-supplied text.
+    replacements = {
+        "__SAMPLE__": html.escape(args.sample_id),
+        "__PLOTLY_LOADER__": embedded_plotly_loader(),
+        "__REPORT_BODY__": report_body,
+    }
+    return re.sub("|".join(replacements), lambda m: replacements[m[0]], template)
 
 
 def main():
@@ -2382,6 +2413,7 @@ def main():
         cell_help.append(("Median mitochondrial reads", "Median across cells of mitochondrial gene records divided by distinct read IDs in each cell, expressed as a percentage."))
     cell_help.append(("Violin plots", "Width shows cell density. The box shows the median and quartiles. The dashed line marks the mean. " + sampling))
     sections = {
+        "empty_read_qc": read_qc.get("n_reads") == 0,
         "sample_title": pbmc_title_block("Summary", "sample-information", help_dl([
             ("Estimated number of cells", cell_def),
             ("Median UMI counts per cell", umi_def + " The median includes zero counts."),

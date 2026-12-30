@@ -1,12 +1,14 @@
 """Check the final HTML and plotted values, including absent and zero results."""
 import html
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures/workflows/single/oracles"
@@ -194,6 +196,38 @@ class ReportDetails(unittest.TestCase):
         self.assertNotIn("Regenerate the read QC summary", body)
         self.assertEqual(data["readQc"]["yield_above_length"]["x_kb"], [2])
 
+    def test_bad_yield_points_do_not_prevent_the_report(self):
+        for curve in (None, {"x_kb": [3, 2], "y_gb": [0.1, None]},
+                      {"x_kb": [1], "y_gb": [-1]}, {"x_kb": None, "y_gb": []}):
+            with self.subTest(curve=curve):
+                body, payload = self.render(custom={
+                    "read-qc-json": json.dumps({"yield_above_length": curve, "quality": {"mean": 23}})
+                })
+                self.assertNotIn("yield_above_length", payload["readQc"])
+                self.assertIn("Regenerate the read QC summary", body)
+                self.assertIn(">23<", body)
+
+    def test_empty_qc_has_no_fake_zero_values_or_empty_plots(self):
+        stats = {"mean": 0, "median": 0, "counts": []}
+        qc = {"n_reads": 0, "quality": stats, "length": stats,
+              "yield_above_length": {"n50_bp": 0, "x_kb": [], "y_gb": []}}
+        doc = self.render(full_html=True, custom={"read-qc-json": json.dumps(qc)})
+        strip = doc.split('<dl class="metric-strip">')[1].split("</dl>")[0]
+        self.assertEqual(strip.count("<dd>NA</dd>"), 5)
+        self.assertIn("No full-length reads were available for read QC.", doc)
+        self.assertIn("没有可用于读段质控的全长读段", doc)
+        self.assertNotIn('id="read-qc-quality"', doc)
+
+    def test_missing_saturation_is_a_gap_and_measured_zero_is_preserved(self):
+        body, payload = self.render(custom={
+            "saturation-tsv": "fraction\tgenes_per_cell\tumis_per_cell\tsaturation\n"
+                              "0.25\t0\t0\t0\n0.5\t1\t1\t0.4312\n1\t2\t3\tNA\n",
+        })
+        self.assertEqual(payload["saturation"]["saturation"], [0, 0.4312, None])
+        self.assertIn("50% depth", body)
+        self.assertIn(">43.12%<", body)
+        self.assertNotIn("Full-depth sequencing saturation", body)
+
     def test_summary_omits_run_settings_and_reference_paths(self):
         body, _ = self.render("light", custom={
             "parameters-tsv": "Parameter\tValue\nref_dir\t/private/root/GRCh38_GRCm39\n"
@@ -263,6 +297,21 @@ class ReportDetails(unittest.TestCase):
                     self.assertNotIn(" ÷ ", help_text)
                 else:
                     self.assertIn("0 ÷ 4 = 0.00%", help_text)
+
+    def test_mapping_counts_must_come_from_one_table_and_cannot_be_percentages(self):
+        for rows in ("Mapped\t900\n", "Unmapped\t10\n", "Mapped\t90%\nUnmapped\t10%\n"):
+            with self.subTest(rows=rows):
+                body, _ = self.render(custom={"rna-qc-metrics-tsv": "Metric\tValue\n" + rows})
+                for metric in ("Mapping rate", "Unmapped rate"):
+                    self.assertRegex(body, rf"{metric}</td>\s*<td[^>]*>NA</td>")
+                self.assertNotIn("For this sample,", body)
+        body, _ = self.render(custom={"rna-qc-metrics-tsv": "Metric\tValue\nInput reads\t24\n"})
+        self.assertIn("24 ÷ 24 = 100.00%", body)
+
+    def test_report_finds_sibling_metrics_module_in_safe_path_mode(self):
+        with patch.dict(os.environ, PYTHONSAFEPATH="1"):
+            body, _ = self.render()
+        self.assertIn("24 ÷ 24 = 100.00%", body)
 
 
 if __name__ == "__main__":
