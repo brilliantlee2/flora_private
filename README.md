@@ -230,6 +230,10 @@ workflow writes directly to that directory. With `--out-dir /data/results/sample
 and `--sample-id sample`, open `/data/results/sample/qc/sample.single_cell_report.html`
 when the console reports `Pipeline completed successfully.`
 
+The report opens in English. Select **中文** beside the RNA tab to switch the
+navigation, metrics, definitions and plots to Chinese, or **English** to switch
+back. Both languages work offline in the same HTML file.
+
 The following paths are relative to `--out-dir`. `<sample>` is the value of
 `--sample-id` and defaults to `sample`.
 
@@ -245,6 +249,12 @@ The following paths are relative to `--out-dir`. `<sample>` is the value of
 | `matrix/<sample>.filtered.tagged.sorted.bam` and `.bam.bai` | Final tagged alignments and index. |
 | `glycine/<sample>.full-length-plus-rescued.fq.gz` | Default path for full-length and rescued reads when Glycine runs. |
 | `qc/barnyard_qc/` | Species-mixing QC for `flora mixed`. |
+
+The HTML report and Excel workbook use the ONT wf-single-cell alignment
+denominator, `Mapped + Unmapped`. **Mapping rate** is the percentage of this
+total with a primary genome alignment. **Unmapped rate** is the percentage
+that did not map. Both exclude secondary and supplementary alignments and
+reads filtered out before alignment. The Sequencing table still uses raw reads.
 
 The default ONT feature backend also writes these outputs.
 

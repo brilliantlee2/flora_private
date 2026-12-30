@@ -59,6 +59,14 @@ const STATIC_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../scripts/report_template.html"),
     ),
     (
+        "report_zh.json",
+        include_bytes!("../scripts/report_zh.json"),
+    ),
+    (
+        "report_language.js",
+        include_bytes!("../scripts/report_language.js"),
+    ),
+    (
         "plotly-2.26.0.min.js",
         include_bytes!("../scripts/plotly-2.26.0.min.js"),
     ),

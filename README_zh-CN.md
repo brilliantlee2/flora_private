@@ -206,6 +206,9 @@ nohup ./flora \
 `Pipeline completed successfully.` 后，打开
 `/data/results/sample/qc/sample.single_cell_report.html` 查看报告。
 
+报告默认显示英文。点击 RNA 栏右侧的 **中文**，即可将导航、指标、说明和图表切换为中文。
+点击 **English** 可切回英文。两种语言都内置在同一份 HTML 中，离线也能切换。
+
 下表路径均相对于 `--out-dir`。`<sample>` 是 `--sample-id` 的值，默认是 `sample`。
 
 | 路径 | 内容 |
@@ -220,6 +223,11 @@ nohup ./flora \
 | `matrix/<sample>.filtered.tagged.sorted.bam` 和 `.bam.bai` | 最终带标签的比对结果及索引。 |
 | `glycine/<sample>.full-length-plus-rescued.fq.gz` | 运行 Glycine 时，全长和挽救 reads 的默认保存路径。 |
 | `qc/barnyard_qc/` | `flora mixed` 的物种混合质控。 |
+
+HTML 报告和 Excel 汇总采用 ONT wf-single-cell 的统计口径。**Mapping rate**
+和 **Unmapped rate** 均以 `Mapped + Unmapped` 为分母，分子分别为基因组
+主比对记录数和未比对记录数。两项均排除次要比对、补充比对和比对前已过滤
+的 reads。Sequencing 表中的百分比仍以原始输入 reads 总数为分母。
 
 默认 ONT 特征识别流程还会输出以下文件和目录。
 

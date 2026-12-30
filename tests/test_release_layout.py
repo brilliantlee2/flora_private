@@ -22,6 +22,8 @@ class ReleaseLayoutTests(unittest.TestCase):
             "run_all.sh",
             "run_all_mixed_species.sh",
             "scripts/report_template.html",
+            "scripts/report_zh.json",
+            "scripts/report_language.js",
             "scripts/plotly-2.26.0.min.js",
             "packaging/build_binary_release.sh",
             "packaging/compile_python_assets.py",
@@ -80,6 +82,8 @@ class ReleaseLayoutTests(unittest.TestCase):
         self.assertNotIn('"${STAGE_DIR}/scripts"', script)
         runtime = (PROJECT_ROOT / "src/workflow_runtime.rs").read_text(encoding="utf-8")
         self.assertIn('include_bytes!("../run_all.sh")', runtime)
+        self.assertIn('include_bytes!("../scripts/report_zh.json")', runtime)
+        self.assertIn('include_bytes!("../scripts/report_language.js")', runtime)
         self.assertIn('pyc!("build_report.pyc")', runtime)
         self.assertIn('pyc!("metrics_summary.pyc")', runtime)
         build_script = (PROJECT_ROOT / "build.rs").read_text(encoding="utf-8")
@@ -91,6 +95,8 @@ class ReleaseLayoutTests(unittest.TestCase):
         for runner_name in ["run_all.sh", "run_all_mixed_species.sh"]:
             runner = (PROJECT_ROOT / runner_name).read_text(encoding="utf-8")
             self.assertIn('report_template.html', runner)
+            self.assertIn('report_zh.json', runner)
+            self.assertIn('report_language.js', runner)
             self.assertIn('plotly-2.26.0.min.js', runner)
 
     def test_glycine_is_integrated_into_flora(self):

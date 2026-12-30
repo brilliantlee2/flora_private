@@ -565,8 +565,8 @@ class ReportTemplateContractTests(unittest.TestCase):
         self.assertIn('Human UMI: %{x:,.0f}', rendered)
         self.assertIn('Mouse UMI: %{y:,.0f}', rendered)
         self.assertIn('Total UMI: %{customdata[2]:,.0f}', rendered)
-        self.assertIn('text: "Human UMI"', rendered)
-        self.assertIn('text: "Mouse UMI"', rendered)
+        self.assertIn('text: tr("Human UMI", "人源 UMI 数")', rendered)
+        self.assertIn('text: tr("Mouse UMI", "鼠源 UMI 数")', rendered)
         self.assertIn('rangemode: "nonnegative"', rendered)
         self.assertIn('displayModeBar: true', rendered)
         self.assertIn('scrollZoom: true', rendered)
@@ -581,7 +581,7 @@ class ReportTemplateContractTests(unittest.TestCase):
         self.assertNotIn('y: 1.02', self.build_report.barnyard_report_script(self.minimal_payload(barnyard=barnyard)))
         self.assertIn('${barnyard.displayed.toLocaleString()} of ${barnyard.totalValid.toLocaleString()}', rendered)
         self.assertIn('function plotIf(id, data, layout, config)', rendered)
-        self.assertIn('Object.assign({}, plotConfig, config || {})', rendered)
+        self.assertIn('Object.assign({}, plotConfig, config, {locale: document.documentElement.lang})', rendered)
         self.assertIn('displayModeBar: false', rendered)
 
     def test_header_only_barnyard_input_renders_empty_state_without_plot_call(self):
@@ -638,6 +638,16 @@ class ReportTemplateContractTests(unittest.TestCase):
         self.assertNotIn("VDJ-B", template)
         self.assertNotIn(">ATAC<", template)
         self.assertLess(TEMPLATE_PATH.stat().st_size, 1_500_000)
+
+    def test_floating_navigation_stays_separate_from_the_library_selector(self):
+        template = self.build_report.load_report_template()
+        content = template.split('<div class="content-area">', 1)[1]
+        before_header = content.split('<div class="sample-info-container">', 1)[0]
+        self.assertIn('<aside class="inline-nav">', before_header)
+        for tab in ("summary", "cells", "library"):
+            self.assertIn(f'data-tab="{tab}"', before_header)
+        self.assertRegex(template, r"\.inline-nav\s*\{\s*position:\s*fixed")
+        self.assertNotIn('class="inline-nav"', content.split('<div class="library-topbar">', 1)[1])
 
     def test_barcode_rank_plot_uses_only_the_5prime_curve(self):
         source = BUILD_REPORT_PATH.read_text(encoding="utf-8")
@@ -919,6 +929,21 @@ class ReportTemplateContractTests(unittest.TestCase):
             ],
         )
 
+    def test_zero_raw_denominator_and_full_length_from_rna_qc(self):
+        qc = pd.DataFrame({"Metric": ["Input reads", "Full length reads"], "Value": [0, 0]})
+        rows, total = self.build_report.build_read_summary(pd.DataFrame(), qc, True, None)
+        self.assertEqual(total, 0)
+        self.assertTrue(all(row["Percent"] == "NA" for row in rows))
+        self.assertEqual(rows[2]["Read count"], "0")
+
+    def test_sample_id_cannot_expand_template_markers(self):
+        sample_id = "S__REPORT_BODY____PLOTLY_LOADER__"
+        rendered = self.build_report.build_html(
+            SimpleNamespace(sample_id=sample_id), self.minimal_payload(), self.report_sections()
+        )
+        self.assertTrue(f"<title>{sample_id} Summary Report</title>" in rendered)
+        self.assertEqual(rendered.count('id="report-language"'), 1)
+
     def test_clean_reads_uses_raw_fastq_count_when_it_differs_from_glycine_total(self):
         report_df = pd.DataFrame(
             [
@@ -1124,7 +1149,7 @@ class ReportTemplateContractTests(unittest.TestCase):
             for chart in ("saturation-genes", "saturation-umis", "saturation-rate"):
                 self.assertIn(f'plotIf("{chart}", [{{x: meanReadsPerCell,', rendered)
             self.assertEqual(rendered.count("customdata: meanReadsPerCellLabels"), 3)
-            self.assertIn('text: "Mean Reads per Cell"', rendered)
+            self.assertIn('text: tr("Mean Reads per Cell", "每个细胞的平均读段数")', rendered)
             self.assertIn("downsampled reads from the processed read table", rendered)
             self.assertIn('"cell": "CELL_A"', rendered)
             self.assertIn('"status": "unassigned"', rendered)
