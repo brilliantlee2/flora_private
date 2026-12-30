@@ -1,5 +1,7 @@
 """Check the final HTML and plotted values, including absent and zero results."""
+import html
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,7 +14,7 @@ GENERATOR = ROOT / "scripts/build_report.py"
 
 
 class ReportDetails(unittest.TestCase):
-    def render(self, mode="skip_glycine", *, custom=None, barcode=False):
+    def render(self, mode="skip_glycine", *, custom=None, barcode=False, full_html=False):
         base = FIXTURES / mode / "output"
         qc = base / "qc"
         upstream = base / "upstream"
@@ -48,9 +50,46 @@ class ReportDetails(unittest.TestCase):
             for key, path in inputs.items():
                 args.extend(["--" + key, str(path)])
             subprocess.run(args, check=True, capture_output=True, text=True)
-            doc = out.read_text().split('<div class="content-wrapper">', 1)[1]
+            doc = out.read_text()
+            if full_html:
+                return doc
+            doc = doc.split('<div class="content-wrapper">', 1)[1]
             payload, _ = json.JSONDecoder().raw_decode(doc.split("const payload = ", 1)[1])
             return doc.split("const payload = ", 1)[0], payload
+
+    def test_bilingual_report_embeds_only_relevant_translations(self):
+        doc = self.render(full_html=True)
+        self.assertIn('<html lang="en"', doc[:500])
+        self.assertEqual(doc.count('id="report-language"'), 1)
+        translations, _ = json.JSONDecoder().raw_decode(doc.split("const reportChinese = ", 1)[1])
+        for label, zh in (("Summary", "概览"), ("Cells", "细胞"), ("Library", "文库"),
+                          ("Mapping rate", "比对率"), ("Unmapped rate", "未比对率"),
+                          ("Mapping & Annotation", "比对与注释")):
+            self.assertEqual(translations[label], zh)
+        self.assertNotIn("Barnyard QC", translations)
+        self.assertNotIn("test", translations)
+        self.assertIn("Plotly.react(", doc)
+        self.assertNotIn('src="report_language.js"', doc)
+        body = doc.split('<div class="tab-content">', 1)[1].split("const payload = ", 1)[0]
+        for definition in re.findall(r'<dd>([^<]+)</dd>', body):
+            if re.search(r'[a-z]', definition):
+                self.assertRegex(translations[html.unescape(definition)], r'[\u4e00-\u9fff]')
+        for en, zh in translations.items():
+            if "For this sample," in en:
+                self.assertIn(en.split("For this sample, ")[1].rstrip("."), zh)
+        self.assertEqual(sum("For this sample," in en for en in translations), 2)
+        self.assertTrue(any("Glycine was skipped" in en for en in translations))
+
+    def test_chinese_unavailable_metrics_and_optional_panels(self):
+        doc = self.render("skip_isoform", full_html=True, custom={
+            "saturation-tsv": lambda s: s.splitlines()[0] + "\n",
+            "rna-qc-metrics-tsv": "Metric\tValue\nInput reads\t24\nMapped\t0\nUnmapped\t0\n",
+        })
+        translations, _ = json.JSONDecoder().raw_decode(doc.split("const reportChinese = ", 1)[1])
+        for phrase in ("Both rates are NA", "Clustering unavailable.", "Isoform analysis was skipped.",
+                       "Saturation curves are unavailable."):
+            self.assertTrue(any(phrase in en for en in translations), phrase)
+        self.assertFalse(any("For this sample," in en for en in translations))
 
     def test_missing_metrics_and_individual_definitions(self):
         body, _ = self.render(custom={

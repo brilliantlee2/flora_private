@@ -800,6 +800,8 @@ for script in prepare_read_tags.py add_cb_ur_tags.py assign_genes.py add_gene_ta
   python_asset "${DOWNSTREAM_DIR}/${script}" >/dev/null
 done
 require_file "${DOWNSTREAM_DIR}/report_template.html" "report_template.html"
+require_file "${DOWNSTREAM_DIR}/report_zh.json" "report_zh.json"
+require_file "${DOWNSTREAM_DIR}/report_language.js" "report_language.js"
 require_file "${DOWNSTREAM_DIR}/plotly-2.26.0.min.js" "plotly-2.26.0.min.js"
 
 if [[ -f "${SCRIPT_DIR}/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then

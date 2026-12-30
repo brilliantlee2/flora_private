@@ -565,8 +565,8 @@ class ReportTemplateContractTests(unittest.TestCase):
         self.assertIn('Human UMI: %{x:,.0f}', rendered)
         self.assertIn('Mouse UMI: %{y:,.0f}', rendered)
         self.assertIn('Total UMI: %{customdata[2]:,.0f}', rendered)
-        self.assertIn('text: "Human UMI"', rendered)
-        self.assertIn('text: "Mouse UMI"', rendered)
+        self.assertIn('text: tr("Human UMI", "人源 UMI 数")', rendered)
+        self.assertIn('text: tr("Mouse UMI", "鼠源 UMI 数")', rendered)
         self.assertIn('rangemode: "nonnegative"', rendered)
         self.assertIn('displayModeBar: true', rendered)
         self.assertIn('scrollZoom: true', rendered)
@@ -581,7 +581,7 @@ class ReportTemplateContractTests(unittest.TestCase):
         self.assertNotIn('y: 1.02', self.build_report.barnyard_report_script(self.minimal_payload(barnyard=barnyard)))
         self.assertIn('${barnyard.displayed.toLocaleString()} of ${barnyard.totalValid.toLocaleString()}', rendered)
         self.assertIn('function plotIf(id, data, layout, config)', rendered)
-        self.assertIn('Object.assign({}, plotConfig, config || {})', rendered)
+        self.assertIn('Object.assign({}, plotConfig, config, {locale: document.documentElement.lang})', rendered)
         self.assertIn('displayModeBar: false', rendered)
 
     def test_header_only_barnyard_input_renders_empty_state_without_plot_call(self):
@@ -1134,7 +1134,7 @@ class ReportTemplateContractTests(unittest.TestCase):
             for chart in ("saturation-genes", "saturation-umis", "saturation-rate"):
                 self.assertIn(f'plotIf("{chart}", [{{x: meanReadsPerCell,', rendered)
             self.assertEqual(rendered.count("customdata: meanReadsPerCellLabels"), 3)
-            self.assertIn('text: "Mean Reads per Cell"', rendered)
+            self.assertIn('text: tr("Mean Reads per Cell", "每个细胞的平均读段数")', rendered)
             self.assertIn("downsampled reads from the processed read table", rendered)
             self.assertIn('"cell": "CELL_A"', rendered)
             self.assertIn('"status": "unassigned"', rendered)

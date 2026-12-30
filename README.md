@@ -230,6 +230,10 @@ workflow writes directly to that directory. With `--out-dir /data/results/sample
 and `--sample-id sample`, open `/data/results/sample/qc/sample.single_cell_report.html`
 when the console reports `Pipeline completed successfully.`
 
+The report opens in English. Select **中文** beside the RNA tab to switch the
+navigation, metrics, definitions and plots to Chinese, or **English** to switch
+back. Both languages work offline in the same HTML file.
+
 The following paths are relative to `--out-dir`. `<sample>` is the value of
 `--sample-id` and defaults to `sample`.
 

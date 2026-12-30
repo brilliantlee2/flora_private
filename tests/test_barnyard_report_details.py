@@ -95,6 +95,15 @@ class BarnyardReportDetailsTests(unittest.TestCase):
         self.assertIn("Ambient filtering was disabled", section)
         self.assertNotIn("1,000 UMIs", section)
 
+    def test_chinese_barnyard_includes_actual_thresholds_and_sampling_counts(self):
+        self.write_table("barnyard_filter_summary.tsv", ambient_umi_threshold_each_species=1250)
+        chinese = report.ReportTranslations()
+        chinese.feed(self.render(singlet_threshold="0.935"))
+        chinese.close()
+        self.assertEqual(chinese.translations["Cross-species doublet rate"], "跨物种双细胞率")
+        for value in ("93.50%", "1,250", "100,000", "25,000"):
+            self.assertTrue(any(value in zh for zh in chinese.translations.values()), value)
+
     def test_legacy_inputs_keep_help_without_assuming_defaults(self):
         section = self.render()
         self.assertNotIn("barnyard-details", section)

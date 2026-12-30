@@ -15,6 +15,7 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pandas as pd
@@ -1204,6 +1205,42 @@ def violin_data_uri(values, color, title, ylabel):
     return f"data:image/png;base64,{encoded}"
 
 
+class ReportTranslations(HTMLParser):
+    """Collect translations for the static text actually used in this report."""
+
+    def __init__(self):
+        super().__init__()
+        self.catalog = json.loads((SCRIPT_DIR / "report_zh.json").read_text(encoding="utf-8"))
+        self.translations = {}
+        self.patterns = []
+        for source, target in self.catalog.items():
+            # Only substitute formatted numbers, never sample names or identifiers.
+            parts = re.split(r"\{\d+\}", source)
+            if len(parts) > 1:
+                pattern = r"([\d,]+(?:\.\d+)?%?)".join(map(re.escape, parts))
+                self.patterns.append((re.compile(pattern), target))
+
+    def translate(self, text):
+        if text in self.catalog:
+            return self.catalog[text]
+        for pattern, target in self.patterns:
+            match = pattern.fullmatch(text)
+            if match:
+                return target.format(*match.groups())
+        return None
+
+    def handle_data(self, data):
+        if self.lasttag in ("style", "script") or not data.strip():
+            return
+        text = " ".join(data.split())
+        if text in self.translations:
+            return
+        # Definitions combine reusable sentences with sample-specific values.
+        parts = [self.translate(s) for s in re.split(r"(?<=\.) ", text)]
+        if all(parts):
+            self.translations[text] = "".join(parts)
+
+
 def new_report_markup(sections, show_saturation=False):
     if sections.get("has_embedding", True):
         cluster_content = """
@@ -1239,6 +1276,28 @@ def new_report_markup(sections, show_saturation=False):
         mean reads per cell and downsampling fractions are required.</p>"""
     return f"""
 <style>
+  #report-language {{
+    display: inline-flex;
+    align-items: center;
+    align-self: center;
+    justify-content: center;
+    margin-left: auto;
+    gap: 6px;
+    min-height: 34px;
+    padding: 5px 13px;
+    border: 1px solid #cbd9e8;
+    border-radius: 8px;
+    color: #17568c;
+    background: white;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.5;
+    cursor: pointer;
+  }}
+  #report-language:hover {{ background: #eff6ff; border-color: #76a9dc; }}
+  #report-language:focus-visible {{ outline: 2px solid #2563eb; outline-offset: 2px; }}
+  html[lang="zh-CN"] body {{ font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; }}
   .report-section {{ margin-bottom: 1.5rem; }}
   .section-heading {{
     display: flex;
@@ -1474,6 +1533,12 @@ def new_report_markup(sections, show_saturation=False):
     .summary-violin-grid {{ grid-template-columns: 1fr; }}
   }}
 </style>
+<button id="report-language" type="button" lang="zh-CN" title="切换到中文" aria-label="切换到中文">
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+    <circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.5" ry="10"/><path d="M2 12h20"/>
+  </svg>
+  <span>中文</span>
+</button>
 <div class="tab-content">
   <div class="tab-pane active" id="summary-tab">
     <section class="summary-section report-section" data-library-content="gene-expression">
@@ -1560,10 +1625,10 @@ def barnyard_report_script(payload):
   const barnyardTraceType = barnyard.displayed > 2000 ? "scattergl" : "scatter";
   const barnyardAssignments = ["human_singlet", "mouse_singlet", "mixed", "unclassified"];
   const barnyardClassLabels = {
-    human_singlet: "Human singlet",
-    mouse_singlet: "Mouse singlet",
-    mixed: "Mixed",
-    unclassified: "Unclassified"
+    human_singlet: tr("Human singlet", "人源单细胞"),
+    mouse_singlet: tr("Mouse singlet", "鼠源单细胞"),
+    mixed: tr("Mixed", "混合"),
+    unclassified: tr("Unclassified", "未分类")
   };
   const barnyardClassColors = {
     human_singlet: "#2E7D32",
@@ -1582,7 +1647,10 @@ def barnyard_report_script(payload):
       mode: "markers",
       name: `${barnyardClassLabels[assignment]} (${fullCount.toLocaleString()})`,
       marker: {color: barnyardClassColors[assignment], size: 5, opacity: 0.68},
-      hovertemplate: "Cell ID: %{customdata[0]}<br>Assignment: %{customdata[1]}<br>Human UMI: %{x:,.0f}<br>Mouse UMI: %{y:,.0f}<br>Total UMI: %{customdata[2]:,.0f}<extra></extra>"
+      hovertemplate: tr(
+        "Cell ID: %{customdata[0]}<br>Assignment: %{customdata[1]}<br>Human UMI: %{x:,.0f}<br>Mouse UMI: %{y:,.0f}<br>Total UMI: %{customdata[2]:,.0f}<extra></extra>",
+        "细胞 ID：%{customdata[0]}<br>分类：%{customdata[1]}<br>人源 UMI 数：%{x:,.0f}<br>鼠源 UMI 数：%{y:,.0f}<br>UMI 总数：%{customdata[2]:,.0f}<extra></extra>"
+      )
     };
   });
   plotIf("barnyard-umi", barnyardTraces, {
@@ -1591,21 +1659,21 @@ def barnyard_report_script(payload):
     hovermode: "closest",
     dragmode: "zoom",
     xaxis: {
-      title: {text: "Human UMI", font: {size: 12}},
+      title: {text: tr("Human UMI", "人源 UMI 数"), font: {size: 12}},
       rangemode: "nonnegative",
       gridcolor: "lightgray",
       zeroline: true,
       automargin: true
     },
     yaxis: {
-      title: {text: "Mouse UMI", font: {size: 12}},
+      title: {text: tr("Mouse UMI", "鼠源 UMI 数"), font: {size: 12}},
       rangemode: "nonnegative",
       gridcolor: "lightgray",
       zeroline: true,
       automargin: true
     },
     legend: {
-      title: {text: "Assignment"},
+      title: {text: tr("Assignment", "分类")},
       font: {size: 10},
       itemsizing: "constant",
       orientation: "v",
@@ -1626,7 +1694,10 @@ def barnyard_report_script(payload):
   });
   const barnyardSamplingNote = document.getElementById("barnyard-sampling-note");
   if (barnyardSamplingNote && barnyard.sampled) {
-    barnyardSamplingNote.textContent = `Showing ${barnyard.displayed.toLocaleString()} of ${barnyard.totalValid.toLocaleString()} valid unique cells using deterministic per-class display sampling.`;
+    barnyardSamplingNote.textContent = tr(
+      `Showing ${barnyard.displayed.toLocaleString()} of ${barnyard.totalValid.toLocaleString()} valid unique cells using deterministic per-class display sampling.`,
+      `共有 ${barnyard.totalValid.toLocaleString()} 个去重后的有效细胞，按类别固定抽样展示其中 ${barnyard.displayed.toLocaleString()} 个。`
+    );
   }
 """
 
@@ -1635,7 +1706,12 @@ def build_html(args, payload, sections):
     barnyard_script = barnyard_report_script(payload)
     saturation = payload.get("saturation") or {}
     show_saturation = bool(saturation.get("mean_reads_per_cell"))
-    report_body = new_report_markup(sections, show_saturation) + f"""
+    template = load_report_template()
+    markup = new_report_markup(sections, show_saturation)
+    chinese = ReportTranslations()
+    chinese.feed(template.replace("__REPORT_BODY__", markup))
+    chinese.close()
+    report_body = markup + f"""
 <script>
   const payload = {script_safe_json(payload)};
   const plotConfig = {{
@@ -1643,6 +1719,8 @@ def build_html(args, payload, sections):
     displaylogo: false,
     displayModeBar: false
   }};
+  const reportChinese = {script_safe_json(chinese.translations)};
+  {(SCRIPT_DIR / "report_language.js").read_text(encoding="utf-8")}
   const baseTemplate = {{
     layout: {{
       colorway: ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"],
@@ -1699,8 +1777,19 @@ def build_html(args, payload, sections):
   function plotIf(id, data, layout, config) {{
     const el = document.getElementById(id);
     if (!el) return;
-    const resolvedConfig = Object.assign({{}}, plotConfig, config || {{}});
-    Plotly.newPlot(id, data, Object.assign({{}}, baseLayout, layout || {{}}), resolvedConfig);
+    const resolvedConfig = Object.assign({{}}, plotConfig, config, {{locale: document.documentElement.lang}});
+    const resolvedLayout = Object.assign({{uirevision: id}}, baseLayout, layout);
+    if (el.data) {{
+      // Only labels change. Trace and point order are stable across languages.
+      data.forEach((trace, index) => {{
+        const previous = el.data[index];
+        if (previous.visible !== undefined) trace.visible = previous.visible;
+        if (previous.selectedpoints !== undefined) trace.selectedpoints = previous.selectedpoints;
+      }});
+      Plotly.react(el, data, resolvedLayout, resolvedConfig);
+    }} else {{
+      Plotly.newPlot(id, data, resolvedLayout, resolvedConfig);
+    }}
     requestAnimationFrame(() => {{
       if (el.offsetParent !== null) Plotly.Plots.resize(el);
     }});
@@ -1724,32 +1813,38 @@ def build_html(args, payload, sections):
       yaxis: {{title: {{text: yTitle}}}}
     }}, extra || {{}});
   }}
+  function renderPlots() {{
+  const assignmentLabels = payload.readSummary.labels.map(label => tr(label, reportChinese[label] || label));
   plotIf("read-assignment-plot", [{{
     x: payload.readSummary.labels,
     y: payload.readSummary.counts,
+    customdata: assignmentLabels,
     type: "bar",
     marker: {{color: "rgba(15, 76, 129, 0.8)", line: {{color: "#0F4C81", width: 1}}}},
-    hovertemplate: "%{{x}}<br>%{{y:,.0f}} reads<extra></extra>"
+    hovertemplate: tr("%{{x}}<br>%{{y:,.0f}} reads<extra></extra>", "%{{customdata}}<br>%{{y:,.0f}} 条读段<extra></extra>")
   }}], {{
     height: 400,
-    title: {{text: "Read assignment summary", font: {{size: 14}}}},
+    title: {{text: tr("Read assignment summary", "读段分配概览"), font: {{size: 14}}}},
     margin: {{l: 58, r: 25, t: 50, b: 66}},
     xaxis: {{
       tickmode: "array", tickvals: payload.readSummary.labels,
-      ticktext: payload.readSummary.labels.map(label => label.replace(/[- ]/, "<br>")),
-      tickangle: 0, automargin: true
+      ticktext: assignmentLabels.map(label => tr(
+        label.replace(/[- ]/, "<br>"),
+        label.replace(/的读段$/, "").replace(/^(条形码|已分配到)/, "$1<br>")
+      )),
+      tickangle: 0, tickfont: {{size: 10}}, automargin: true
     }},
-    yaxis: {{title: {{text: "Reads"}}}}
+    yaxis: {{title: {{text: tr("Reads", "读段数")}}}}
   }});
 
   const rq = payload.readQc || {{}};
   if (rq.quality) {{
-    plotIf("read-qc-quality", [{{x: rq.quality.bins || [], y: rq.quality.counts || [], type: "bar", marker: {{color: "rgba(15, 76, 129, 0.8)", line: {{color: "#0F4C81", width: 1}}}}}}], pbmcLineLayout("Read quality", "Mean Q score", "Reads", {{
+    plotIf("read-qc-quality", [{{x: rq.quality.bins || [], y: rq.quality.counts || [], type: "bar", marker: {{color: "rgba(15, 76, 129, 0.8)", line: {{color: "#0F4C81", width: 1}}}}}}], pbmcLineLayout(tr("Read quality", "读段质量"), tr("Mean Q score", "平均 Q 值"), tr("Reads", "读段数"), {{
       height: 360
     }}));
   }}
   if (rq.length) {{
-    plotIf("read-qc-length", [{{x: rq.length.bins_kb || [], y: rq.length.counts || [], type: "bar", marker: {{color: "rgba(46, 124, 188, 0.8)", line: {{color: "#2E7CBC", width: 1}}}}}}], pbmcLineLayout("Read length", "Read length (kb)", "Reads", {{
+    plotIf("read-qc-length", [{{x: rq.length.bins_kb || [], y: rq.length.counts || [], type: "bar", marker: {{color: "rgba(46, 124, 188, 0.8)", line: {{color: "#2E7CBC", width: 1}}}}}}], pbmcLineLayout(tr("Read length", "读段长度"), tr("Read length (kb)", "读段长度（kb）"), tr("Reads", "读段数"), {{
       height: 360
     }}));
   }}
@@ -1758,8 +1853,8 @@ def build_html(args, payload, sections):
     plotIf("read-qc-yield", [{{
       x: cutoffs, y: rq.yield_above_length.y_gb || [], type: "scatter",
       mode: cutoffs.length === 1 ? "markers" : "lines", line: {{color: "#1358A2", width: 3}},
-      hovertemplate: "Length ≥ %{{x}} kb<br>Yield %{{y}} Gb<extra></extra>"
-    }}], pbmcLineLayout("Base yield above read length", "Read length cutoff (kb)", "Yield at or above cutoff (Gb)", {{
+      hovertemplate: tr("Length ≥ %{{x}} kb<br>Yield %{{y}} Gb<extra></extra>", "读段长度 ≥ %{{x}} kb<br>碱基总量：%{{y}} Gb<extra></extra>")
+    }}], pbmcLineLayout(tr("Base yield above read length", "达到长度阈值的读段碱基总量"), tr("Read length cutoff (kb)", "读段长度阈值（kb）"), tr("Yield at or above cutoff (Gb)", "达到阈值的碱基总量（Gb）"), {{
       height: 360
     }}));
   }}
@@ -1805,7 +1900,7 @@ def build_html(args, payload, sections):
         zeroline: false
       }},
       annotations: [{{
-        text: percent ? "Percent" : "Count",
+        text: percent ? tr("Percent", "百分比") : tr("Count", "数量"),
         x: 0,
         y: 1,
         yshift: 30,
@@ -1818,18 +1913,21 @@ def build_html(args, payload, sections):
       }}]
     }});
   }}
-  plotTemplateViolin("violin-reads", perCell.reads, "Reads");
-  plotTemplateViolin("violin-umis", perCell.umis, "UMIs");
-  plotTemplateViolin("violin-genes", perCell.genes, "Genes");
-  plotTemplateViolin("violin-mito", perCell.mito_percent, "Mito reads (%)", true);
+  plotTemplateViolin("violin-reads", perCell.reads, tr("Reads", "读段数"));
+  plotTemplateViolin("violin-umis", perCell.umis, tr("UMIs", "UMI 数"));
+  plotTemplateViolin("violin-genes", perCell.genes, tr("Genes", "基因数"));
+  plotTemplateViolin("violin-mito", perCell.mito_percent, tr("Mito reads (%)", "线粒体读段占比（%）"), true);
 
   const rankData = [];
   if (payload.barcodeRank5p && payload.barcodeRank5p.is_true === null) {{
     rankData.push({{
       x: payload.barcodeRank5p.rank, y: payload.barcodeRank5p.count,
-      type: "scattergl", mode: "lines+markers", name: "Candidates",
+      type: "scattergl", mode: "lines+markers", name: tr("Candidates", "候选条形码"),
       marker: {{size: 3}}, line: {{color: "#526780", width: 3}},
-      hovertemplate: "Rank: %{{x:,.0f}}<br>Read counts: %{{y:,.0f}}<extra></extra>"
+      hovertemplate: tr(
+        "Rank: %{{x:,.0f}}<br>Read counts: %{{y:,.0f}}<extra></extra>",
+        "排名：%{{x:,.0f}}<br>读段数：%{{y:,.0f}}<extra></extra>"
+      )
     }});
   }} else if (payload.barcodeRank5p) {{
     const rankMask = payload.barcodeRank5p.is_true || [];
@@ -1841,7 +1939,10 @@ def build_html(args, payload, sections):
       name: "TRUE",
       connectgaps: false,
       line: {{color: "#1358A2", width: 3, simplify: false}},
-      hovertemplate: "TRUE<br>Rank: %{{x:,.0f}}<br>Read counts: %{{y:,.0f}}<extra></extra>"
+      hovertemplate: tr(
+        "TRUE<br>Rank: %{{x:,.0f}}<br>Read counts: %{{y:,.0f}}<extra></extra>",
+        "TRUE<br>排名：%{{x:,.0f}}<br>读段数：%{{y:,.0f}}<extra></extra>"
+      )
     }});
     rankData.push({{
       x: payload.barcodeRank5p.rank,
@@ -1851,7 +1952,10 @@ def build_html(args, payload, sections):
       name: "NOISE",
       connectgaps: false,
       line: {{color: "#DDDDDD", width: 3, simplify: false}},
-      hovertemplate: "NOISE<br>Rank: %{{x:,.0f}}<br>Read counts: %{{y:,.0f}}<extra></extra>"
+      hovertemplate: tr(
+        "NOISE<br>Rank: %{{x:,.0f}}<br>Read counts: %{{y:,.0f}}<extra></extra>",
+        "NOISE<br>排名：%{{x:,.0f}}<br>读段数：%{{y:,.0f}}<extra></extra>"
+      )
     }});
   }}
   plotIf("barcode-rank", rankData, {{
@@ -1862,7 +1966,7 @@ def build_html(args, payload, sections):
     hovermode: "closest",
     xaxis: {{
       type: "log",
-      title: {{text: "Barcode in Rank-descending Order", standoff: 12, font: {{size: 12, color: "#2c3e50"}}}},
+      title: {{text: tr("Barcode in Rank-descending Order", "条形码排名（按读段数降序）"), standoff: 12, font: {{size: 12, color: "#2c3e50"}}}},
       tickfont: {{size: 10, color: "#2c3e50"}},
       color: "black",
       showline: true,
@@ -1894,7 +1998,7 @@ def build_html(args, payload, sections):
       linecolor: "black"
     }},
     annotations: [{{
-      text: "Read Counts",
+      text: tr("Read Counts", "读段数"),
       x: 0,
       y: 1,
       yshift: 30,
@@ -1920,13 +2024,16 @@ def build_html(args, payload, sections):
   }});
   const rankNote = document.getElementById("barcode-rank-note");
   if (rankNote && !payload.barcodeRank5p) {{
-    rankNote.textContent = "5′ barcode counts unavailable.";
+    rankNote.textContent = tr("5′ barcode counts unavailable.", "无可用的 5′ 端条形码计数。");
   }} else if (rankNote && payload.barcodeRank5p.is_true === null) {{
-    rankNote.textContent = "5′ whitelist unavailable. All candidates are shown together.";
+    rankNote.textContent = tr("5′ whitelist unavailable. All candidates are shown together.", "无可用的 5′ 端白名单，所有候选条形码合并显示。");
   }} else if (rankNote) {{
     const truePoints = payload.barcodeRank5p.true_points;
     const noisePoints = payload.barcodeRank5p.noise_points;
-    rankNote.textContent = `5' barcode ranks: TRUE ${{truePoints.toLocaleString()}}, NOISE ${{noisePoints.toLocaleString()}}.`;
+    rankNote.textContent = tr(
+      `5' barcode ranks: TRUE ${{truePoints.toLocaleString()}}, NOISE ${{noisePoints.toLocaleString()}}.`,
+      `5′ 端条形码排名：TRUE ${{truePoints.toLocaleString()}}，NOISE ${{noisePoints.toLocaleString()}}。`
+    );
   }}
 
   const beadPalette = [
@@ -1950,14 +2057,17 @@ def build_html(args, payload, sections):
       color: beadPalette[i % beadPalette.length],
       line: {{color: beadPalette[i % beadPalette.length].replace("0.8", "1"), width: 1}}
     }},
-    hovertemplate: `<b>${{x}} beads per droplet</b><br>Count: %{{y:,.0f}}<br><extra></extra>`
+    hovertemplate: tr(
+      `<b>${{x}} beads per droplet</b><br>Count: %{{y:,.0f}}<br><extra></extra>`,
+      `<b>每个液滴含 ${{x}} 颗磁珠</b><br>细胞数：%{{y:,.0f}}<br><extra></extra>`
+    )
   }}));
   const beadMax = Math.max(1, ...(payload.beads.x || []).map(Number));
   plotIf("beads-per-droplet", beadData, {{
     height: 360,
     margin: {{l: 30, r: 20, t: 36, b: 40}},
     xaxis: {{
-      title: {{text: "Number of beads per droplet", font: {{family: "Inter", size: 12, color: "#2c3e50"}}}},
+      title: {{text: tr("Number of beads per droplet", "每个液滴的磁珠数"), font: {{family: "Inter", size: 12, color: "#2c3e50"}}}},
       showgrid: false,
       zeroline: false,
       tickfont: {{size: 10, color: "#2c3e50"}},
@@ -1975,7 +2085,7 @@ def build_html(args, payload, sections):
     plot_bgcolor: "rgba(0,0,0,0)",
     paper_bgcolor: "rgba(0,0,0,0)",
     annotations: [{{
-      text: "Count",
+      text: tr("Count", "细胞数"),
       xref: "paper",
       yref: "paper",
       x: 0,
@@ -2002,7 +2112,10 @@ def build_html(args, payload, sections):
     bargroupgap: 0.1
   }});
   const beadsNote = document.getElementById("beads-note");
-  if (beadsNote) beadsNote.textContent = `${{(payload.beads.n_cells || 0).toLocaleString()}} cells summarized from final barcode-to-cell assignments.`;
+  if (beadsNote) beadsNote.textContent = tr(
+    `${{(payload.beads.n_cells || 0).toLocaleString()}} cells summarized from final barcode-to-cell assignments.`,
+    `根据最终的条形码与细胞对应关系，共统计了 ${{(payload.beads.n_cells || 0).toLocaleString()}} 个细胞。`
+  );
 
 {barnyard_script}
 
@@ -2014,6 +2127,7 @@ def build_html(args, payload, sections):
     return String(a).localeCompare(String(b), undefined, {{numeric: true}});
   }});
   const clusterPalette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf", "#13c2c2", "#bdb76b", "#6a5acd", "#20b2aa", "#ff6347"];
+  const clusterLabel = label => label === "unassigned" ? tr(label, "未分配") : label;
   const clusterTraces = clusterLabels.map((label, index) => {{
     const rows = rnaCells.filter(row => row.leiden === label);
     return {{
@@ -2023,13 +2137,16 @@ def build_html(args, payload, sections):
       customdata: rows.map(row => row.total_counts),
       type: rnaTraceType,
       mode: "markers",
-      name: label === "unassigned" ? "Unassigned" : `Cluster ${{label}}`,
+      name: label === "unassigned" ? tr("Unassigned", "未分配") : tr(`Cluster ${{label}}`, `细胞簇 ${{label}}`),
       marker: {{
         color: label === "unassigned" ? "#B7BDC5" : clusterPalette[index % clusterPalette.length],
         size: 3,
         opacity: 0.7
       }},
-      hovertemplate: "Cell: %{{text}}<br>Cluster: " + label + "<br>UMIs: %{{customdata:,.0f}}<extra></extra>"
+      hovertemplate: tr(
+        "Cell: %{{text}}<br>Cluster: " + label + "<br>UMIs: %{{customdata:,.0f}}<extra></extra>",
+        "细胞：%{{text}}<br>细胞簇：" + clusterLabel(label) + "<br>UMI 数：%{{customdata:,.0f}}<extra></extra>"
+      )
     }};
   }});
   const umapLayout = {{
@@ -2056,7 +2173,7 @@ def build_html(args, payload, sections):
   plotIf("rna-cluster-assignment", clusterTraces, Object.assign({{}}, umapLayout, {{
     showlegend: true,
     legend: {{
-      title: {{text: "Cluster", font: {{size: 12}}}},
+      title: {{text: tr("Cluster", "细胞簇"), font: {{size: 12}}}},
       font: {{size: 10, family: "Arial"}},
       itemsizing: "constant",
       x: 1.02,
@@ -2069,7 +2186,7 @@ def build_html(args, payload, sections):
     x: rnaCells.map(row => row.UMAP_1),
     y: rnaCells.map(row => row.UMAP_2),
     text: rnaCells.map(row => row.cell),
-    customdata: rnaCells.map(row => row.leiden),
+    customdata: rnaCells.map(row => clusterLabel(row.leiden)),
     type: rnaTraceType,
     mode: "markers",
     showlegend: false,
@@ -2086,7 +2203,10 @@ def build_html(args, payload, sections):
         tickfont: {{size: 10}}
       }}
     }},
-    hovertemplate: "Cell: %{{text}}<br>Cluster: %{{customdata}}<br>UMIs: %{{marker.color:,.0f}}<extra></extra>"
+    hovertemplate: tr(
+      "Cell: %{{text}}<br>Cluster: %{{customdata}}<br>UMIs: %{{marker.color:,.0f}}<extra></extra>",
+      "细胞：%{{text}}<br>细胞簇：%{{customdata}}<br>UMI 数：%{{marker.color:,.0f}}<extra></extra>"
+    )
   }}], Object.assign({{}}, umapLayout, {{
     margin: {{l: 40, r: 30, t: 20, b: 60}},
     showlegend: false
@@ -2095,29 +2215,37 @@ def build_html(args, payload, sections):
   const sat = payload.saturation || {{}};
   const meanReadsPerCell = sat.mean_reads_per_cell || [];
   const meanReadsPerCellLabels = sat.mean_reads_per_cell_labels || [];
-  const saturationXAxis = {{title: {{text: "Mean Reads per Cell", font: {{size: 12}}}}, tickformat: "~s"}};
-  const saturationHover = "Mean reads per cell %{{customdata}}<br>Median %{{y:,.1f}}<extra></extra>";
+  const saturationXAxis = {{title: {{text: tr("Mean Reads per Cell", "每个细胞的平均读段数"), font: {{size: 12}}}}, tickformat: "~s"}};
+  const saturationHover = tr(
+    "Mean reads per cell %{{customdata}}<br>Median %{{y:,.1f}}<extra></extra>",
+    "每个细胞的平均读段数：%{{customdata}}<br>中位数：%{{y:,.1f}}<extra></extra>"
+  );
   plotIf("saturation-genes", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: sat.genes_per_cell || [], type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationHover}}], {{
     height: 400,
-    title: {{text: "Median Genes per Cell", font: {{size: 14}}}},
+    title: {{text: tr("Median Genes per Cell", "每个细胞的基因数中位数"), font: {{size: 14}}}},
     xaxis: saturationXAxis,
-    yaxis: {{title: {{text: "Median Genes per Cell", standoff: 0}}}}
+    yaxis: {{title: {{text: tr("Median Genes per Cell", "每个细胞的基因数中位数"), standoff: 0}}}}
   }});
   plotIf("saturation-umis", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: sat.umis_per_cell || [], type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationHover}}], {{
     height: 400,
-    title: {{text: "Median UMI counts per cell", font: {{size: 14}}}},
+    title: {{text: tr("Median UMI counts per cell", "每个细胞的 UMI 数中位数"), font: {{size: 14}}}},
     xaxis: saturationXAxis,
-    yaxis: {{title: {{text: "Median UMI Counts per Cell"}}}}
+    yaxis: {{title: {{text: tr("Median UMI Counts per Cell", "每个细胞的 UMI 数中位数")}}}}
   }});
-  plotIf("saturation-rate", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: (sat.saturation || []).map(v => v * 100), type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: "Mean reads per cell %{{customdata}}<br>Saturation %{{y:.2f}}%<extra></extra>"}}], {{
+  const saturationRateHover = tr(
+    "Mean reads per cell %{{customdata}}<br>Saturation %{{y:.2f}}%<extra></extra>",
+    "每个细胞的平均读段数：%{{customdata}}<br>饱和度：%{{y:.2f}}%<extra></extra>"
+  );
+  plotIf("saturation-rate", [{{x: meanReadsPerCell, customdata: meanReadsPerCellLabels, y: (sat.saturation || []).map(v => v * 100), type: "scatter", mode: "lines", line: {{color: "#1358A2", width: 3}}, showlegend: false, hovertemplate: saturationRateHover}}], {{
     height: 400,
-    title: {{text: "Sequencing saturation", font: {{size: 14}}}},
+    title: {{text: tr("Sequencing saturation", "测序饱和度"), font: {{size: 14}}}},
     xaxis: saturationXAxis,
-    yaxis: {{title: {{text: "Sequencing saturation (%)"}}, ticksuffix: "%", range: [0, 100]}}
+    yaxis: {{title: {{text: tr("Sequencing saturation (%)", "测序饱和度（%）")}}, ticksuffix: "%", range: [0, 100]}}
   }});
+  }}
+  renderPlots();
 </script>
 """
-    template = load_report_template()
     return (
         template
         .replace("__SAMPLE__", html.escape(args.sample_id))

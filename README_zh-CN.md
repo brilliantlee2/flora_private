@@ -206,6 +206,9 @@ nohup ./flora \
 `Pipeline completed successfully.` 后，打开
 `/data/results/sample/qc/sample.single_cell_report.html` 查看报告。
 
+报告默认显示英文。点击 RNA 栏右侧的 **中文**，即可将导航、指标、说明和图表切换为中文。
+点击 **English** 可切回英文。两种语言都内置在同一份 HTML 中，离线也能切换。
+
 下表路径均相对于 `--out-dir`。`<sample>` 是 `--sample-id` 的值，默认是 `sample`。
 
 | 路径 | 内容 |
