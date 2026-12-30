@@ -109,11 +109,21 @@ def ratio(numerator, denominator):
     return numerator / denominator
 
 
+def mapping_rates(mapped, unmapped):
+    """SeqKit bam -s counts primary mapped and unmapped records as TotalReads."""
+    if any(n is None or not math.isfinite(n) or n < 0 or not float(n).is_integer()
+           for n in (mapped, unmapped)):
+        return None, None, None
+    total = mapped + unmapped
+    return total, ratio(mapped, total), ratio(unmapped, total)
+
+
 def metric_rows(sample_id, species, read_qc, metrics, saturation, clean_count):
     quality = read_qc.get("quality", {})
     length = read_qc.get("length", {})
     yield_data = read_qc.get("yield_above_length", {})
     raw_reads = metrics.get("Input reads")
+    _, mapping_rate, unmapped_rate = mapping_rates(metrics.get("Mapped"), metrics.get("Unmapped"))
     rows = [
         ("SampleName", sample_id, "text", False),
         ("species", species, "text", False),
@@ -143,13 +153,8 @@ def metric_rows(sample_id, species, read_qc, metrics, saturation, clean_count):
         ("Cell-assigned", metrics.get("Reads assigned to final cells"), "integer", False),
         ("Gene assigned", metrics.get("Gene assigned reads"), "integer", False),
         ("Transcript assigned", metrics.get("Transcript assigned reads"), "integer", False),
-        (
-            "Aligned BAM reads / total reads",
-            ratio(metrics.get("Aligned BAM reads"), raw_reads),
-            "percent",
-            False,
-        ),
-        ("Unmapped / total reads", ratio(metrics.get("Unmapped"), raw_reads), "percent", False),
+        ("Mapping rate", mapping_rate, "percent", False),
+        ("Unmapped rate", unmapped_rate, "percent", False),
         ("Unique genes", metrics.get("Unique genes"), "integer", False),
         ("Unique isoforms", metrics.get("Unique isoforms"), "integer", False),
     ]

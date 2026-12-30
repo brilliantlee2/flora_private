@@ -246,6 +246,12 @@ The following paths are relative to `--out-dir`. `<sample>` is the value of
 | `glycine/<sample>.full-length-plus-rescued.fq.gz` | Default path for full-length and rescued reads when Glycine runs. |
 | `qc/barnyard_qc/` | Species-mixing QC for `flora mixed`. |
 
+The HTML report and Excel workbook use the ONT wf-single-cell alignment
+denominator, `Mapped + Unmapped`. **Mapping rate** is the percentage of this
+total with a primary genome alignment. **Unmapped rate** is the percentage
+that did not map. Both exclude secondary and supplementary alignments and
+reads filtered out before alignment. The Sequencing table still uses raw reads.
+
 The default ONT feature backend also writes these outputs.
 
 | Path | Contents |

@@ -1059,30 +1059,42 @@ def summary_rows(report_df, qc_df, per_cell):
     return rows
 
 
-def mapping_summary(report_df, qc_df, denominator, skip_glycine):
-    aligned = metric(report_df, qc_df, "Aligned BAM reads")
-    unmapped = metric(report_df, qc_df, "Unmapped")
-    if denominator is None:
-        denominator = metric(report_df, qc_df, "Input reads")
-    aligned_ratio = aligned / denominator if aligned is not None and denominator else None
-    unmapped_ratio = unmapped / denominator if unmapped is not None and denominator else None
-    aligned_percent = format_percent(aligned_ratio)
+def mapping_summary(report_df, qc_df):
+    if __package__:
+        from .metrics_summary import mapping_rates
+    else:
+        from metrics_summary import mapping_rates
+
+    # Use the same RNA QC counts as the workbook. Older reports may only
+    # provide the alignment counts in the report metrics table.
+    mapped = metric(qc_df, report_df, "Mapped")
+    unmapped = metric(qc_df, report_df, "Unmapped")
+    total, mapping_rate, unmapped_rate = mapping_rates(mapped, unmapped)
+    mapped_percent = format_percent(mapping_rate)
+    unmapped_percent = format_percent(unmapped_rate)
     rows = [
-        {"Metric": "Aligned BAM reads / total reads", "Value": aligned_percent},
-        {"Metric": "Unmapped / total reads", "Value": format_percent(unmapped_ratio)},
+        {"Metric": "Mapping rate", "Value": mapped_percent},
+        {"Metric": "Unmapped rate", "Value": unmapped_percent},
         {"Metric": "Unique genes", "Value": metric_text(report_df, qc_df, "Unique genes")},
         {"Metric": "Unique isoforms", "Value": metric_text(report_df, qc_df, "Unique isoforms")},
     ]
-    raw_source = ("all records in the supplied full-length FASTQ because Glycine was skipped"
-                  if skip_glycine else "all input FASTQ records before Glycine filtering")
-    definition = (
-        "The numerator counts distinct read IDs with at least one mapped record in the genome BAM. "
-        "Each read counts once, regardless of how many alignments it has or whether it was assigned to a cell or gene. "
-        f"The denominator is Raw reads in the Sequencing table ({raw_source})."
+    mapped_help = (
+        "Percentage of reads submitted for genome alignment that mapped to the reference. "
+        "Calculated as Mapped / (Mapped + Unmapped), where Mapped counts primary alignments only. "
+        "Both rates exclude secondary and supplementary alignments."
     )
-    if aligned_percent != "NA":
-        definition += f" For this sample, {format_integer(aligned)} ÷ {format_integer(denominator)} = {aligned_percent}."
-    return rows, definition
+    unmapped_help = (
+        "Percentage of reads submitted for genome alignment that did not map to the reference. "
+        "Calculated as Unmapped / (Mapped + Unmapped). Both rates exclude reads filtered out before alignment."
+    )
+    if total:
+        mapped_help += f" For this sample, {format_integer(mapped)} ÷ {format_integer(total)} = {mapped_percent}."
+        unmapped_help += f" For this sample, {format_integer(unmapped)} ÷ {format_integer(total)} = {unmapped_percent}."
+    elif total == 0:
+        mapped_help += " Both rates are NA because Mapped + Unmapped is zero."
+    else:
+        mapped_help += " Both rates are NA because valid alignment counts are unavailable."
+    return rows, mapped_help, unmapped_help
 
 
 def per_cell_payload(path):
@@ -2141,8 +2153,8 @@ def main():
         singlet_threshold=params.get("singlet_threshold"),
     )
 
-    read_summary_rows, total_reads = build_read_summary(report_df, qc_df, args.skip_glycine, args.glycine_stats)
-    mapping_rows, aligned_definition = mapping_summary(report_df, qc_df, total_reads, args.skip_glycine)
+    read_summary_rows, _ = build_read_summary(report_df, qc_df, args.skip_glycine, args.glycine_stats)
+    mapping_rows, mapped_help, unmapped_help = mapping_summary(report_df, qc_df)
     per_cell = per_cell_payload(args.per_cell_qc_tsv)
     summary_violin_rows = summary_violin_cards([
         {
@@ -2285,8 +2297,8 @@ def main():
         ])),
         "read_summary_rows": pbmc_metric_rows_3col(read_summary_rows) + skip_note,
         "mapping_bar": pbmc_section_bar("Mapping & Annotation", "mapping-detail", help_dl([
-            ("Aligned BAM reads / total reads", aligned_definition),
-            ("Unmapped / total reads", "Unmapped BAM records divided by all input reads. Reads removed before alignment contribute to neither mapping count, so the two percentages can sum to less than 100%."),
+            ("Mapping rate", mapped_help),
+            ("Unmapped rate", unmapped_help),
             ("Unique genes", unique_def),
             ("Unique isoforms", isoform_def),
         ])),

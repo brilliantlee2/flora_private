@@ -82,8 +82,11 @@ class MetricsSummaryTests(unittest.TestCase):
                 "Reads assigned to final cells\t500\n"
                 "Gene assigned reads\t450\n"
                 "Transcript assigned reads\t400\n"
-                "Aligned BAM reads\t800\n"
-                "Unmapped\t200\n"
+                "Aligned BAM reads\t380\n"
+                "Pass reads\t600\n"
+                "Mapped\t375\n"
+                "Unmapped\t125\n"
+                "Supplementary\t37\n"
                 "Unique genes\t99\n"
                 "Unique isoforms\t44\n",
                 encoding="utf-8",
@@ -130,9 +133,30 @@ class MetricsSummaryTests(unittest.TestCase):
             self.assertEqual(values["Mean reads per cell"], "500.0")
             self.assertEqual(values["Clean reads"], "850")
             self.assertEqual(values["Sequencing saturation"], "0.4")
-            self.assertEqual(values["Aligned BAM reads / total reads"], "0.8")
-            self.assertEqual(values["Unmapped / total reads"], "0.2")
+            self.assertNotIn("Aligned BAM reads / total reads", values)
+            self.assertNotIn("Unmapped / total reads", values)
+            self.assertEqual(values["Mapping rate"], "0.75")
+            self.assertEqual(values["Unmapped rate"], "0.25")
             self.assertNotIn('patternType="solid"', workbook_styles(output))
+
+    def test_mapping_rates_preserve_zero_and_leave_undefined_percentages_blank(self):
+        module = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "metrics_summary.xlsx"
+            for counts, expected in [
+                ({"Mapped": 0, "Unmapped": 5}, ("0.0", "1.0")),
+                ({"Mapped": 5, "Unmapped": 0}, ("1.0", "0.0")),
+                ({"Mapped": 0, "Unmapped": 0}, ("", "")),
+                ({"Mapped": 5}, ("", "")),
+                ({"Unmapped": 5}, ("", "")),
+            ]:
+                with self.subTest(counts=counts):
+                    metrics = {"Input reads": 20, "Aligned BAM reads": 8, **counts}
+                    rows = module.metric_rows("sample", "GRCh38", {}, metrics, None, 15)
+                    module.write_xlsx(output, rows)
+                    headers, data = workbook_rows(output)
+                    values = dict(zip(headers, data))
+                    self.assertEqual((values["Mapping rate"], values["Unmapped rate"]), expected)
 
     def test_skip_glycine_sets_clean_reads_to_full_length(self):
         module = load_module()

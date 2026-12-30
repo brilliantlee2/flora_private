@@ -183,32 +183,47 @@ class ReportDetails(unittest.TestCase):
             self.assertIn('--barcode-validity-tsv "${BARCODE_VALIDITY_SUMMARY}"', qc_args)
             self.assertNotIn("--barcode-validity-tsv", report_args)
 
-    def test_mapping_help_uses_distinct_mapped_reads_and_sequencing_raw_reads(self):
-        body, _ = self.render("light", custom={
-            "report-metrics-tsv": lambda s: s.replace("Input reads\t24\t24", "Input reads\t1200\t1,200"),
-            "rna-qc-metrics-tsv": lambda s: s.replace("Aligned BAM reads\t24", "Aligned BAM reads\t17"),
-        })
-        help_text = body.split('id="mapping-detail"', 1)[1].split("</dl>", 1)[0]
-        self.assertIn("distinct read ID", help_text)
-        self.assertIn("Raw reads", help_text)
-        self.assertIn("before Glycine filtering", help_text)
-        self.assertIn("17 ÷ 1,200 = 1.42%", help_text)
-        self.assertRegex(body, r"Aligned BAM reads / total reads</td>\s*<td[^>]*>1.42%</td>")
-
-    def test_mapping_help_with_glycine_skipped_and_unavailable_ratios(self):
-        for aligned, raw, expected in [("0", 24, "0 ÷ 24 = 0.00%"), ("NA", 24, None), ("0", 0, None)]:
-            with self.subTest(aligned=aligned, raw=raw):
-                body, _ = self.render(custom={
-                    "report-metrics-tsv": lambda s: s.replace("Input reads\t24\t24", f"Input reads\t{raw}\t{raw}"),
-                    "rna-qc-metrics-tsv": lambda s: s.replace("Aligned BAM reads\t24", f"Aligned BAM reads\t{aligned}"),
+    def test_mapping_rates_use_only_primary_mapped_and_unmapped_counts(self):
+        for mode in ("light", "skip_glycine"):
+            with self.subTest(mode=mode):
+                body, _ = self.render(mode, custom={
+                    "report-metrics-tsv": "Section\tMetric\tValue\nExperiment summary\tInput reads\t2000\n"
+                                          "Read assignment summary\tFull length\t1600\n",
+                    "rna-qc-metrics-tsv": "Metric\tValue\nInput reads\t2000\nPass reads\t1600\n"
+                                          "Mapped\t900\nUnmapped\t300\nSupplementary\t50\n"
+                                          "Aligned BAM reads\t910\nAligned BAM records\t1250\n",
                 })
                 help_text = body.split('id="mapping-detail"', 1)[1].split("</dl>", 1)[0]
-                self.assertIn("supplied full-length FASTQ", help_text)
-                if expected:
-                    self.assertIn(expected, help_text)
-                else:
+                for term in ["primary", "secondary", "supplementary", "Mapped + Unmapped",
+                             "900 ÷ 1,200 = 75.00%", "300 ÷ 1,200 = 25.00%"]:
+                    self.assertIn(term, help_text)
+                self.assertRegex(body, r"Mapping rate</td>\s*<td[^>]*>75.00%</td>")
+                self.assertRegex(body, r"Unmapped rate</td>\s*<td[^>]*>25.00%</td>")
+                self.assertNotIn("Aligned BAM reads / total reads", body)
+                self.assertNotIn("Unmapped / total reads", body)
+                self.assertRegex(body, r"Full length</td>\s*<td[^>]*>1,600</td>\s*<td[^>]*>80.00%</td>")
+
+    def test_mapping_rates_distinguish_zero_from_missing_counts(self):
+        for mapped, unmapped, rates in [
+            (0, 4, ("0.00%", "100.00%")),
+            (4, 0, ("100.00%", "0.00%")),
+            (0, 0, ("NA", "NA")),
+            ("NA", 4, ("NA", "NA")),
+            (4, "NA", ("NA", "NA")),
+        ]:
+            with self.subTest(mapped=mapped, unmapped=unmapped):
+                body, _ = self.render(custom={
+                    "report-metrics-tsv": "Section\tMetric\tValue\n",
+                    "rna-qc-metrics-tsv": "Metric\tValue\nInput reads\t24\nAligned BAM reads\t17\n"
+                                          f"Mapped\t{mapped}\nUnmapped\t{unmapped}\n",
+                })
+                for label, rate in zip(("Mapping rate", "Unmapped rate"), rates):
+                    self.assertRegex(body, rf"{label}</td>\s*<td[^>]*>{rate}</td>")
+                help_text = body.split('id="mapping-detail"', 1)[1].split("</dl>", 1)[0]
+                if rates[0] == "NA":
                     self.assertNotIn(" ÷ ", help_text)
-                    self.assertRegex(body, r"Aligned BAM reads / total reads</td>\s*<td[^>]*>NA</td>")
+                else:
+                    self.assertIn("0 ÷ 4 = 0.00%", help_text)
 
 
 if __name__ == "__main__":

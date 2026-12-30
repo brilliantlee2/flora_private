@@ -221,6 +221,11 @@ nohup ./flora \
 | `glycine/<sample>.full-length-plus-rescued.fq.gz` | 运行 Glycine 时，全长和挽救 reads 的默认保存路径。 |
 | `qc/barnyard_qc/` | `flora mixed` 的物种混合质控。 |
 
+HTML 报告和 Excel 汇总采用 ONT wf-single-cell 的统计口径。**Mapping rate**
+和 **Unmapped rate** 均以 `Mapped + Unmapped` 为分母，分子分别为基因组
+主比对记录数和未比对记录数。两项均排除次要比对、补充比对和比对前已过滤
+的 reads。Sequencing 表中的百分比仍以原始输入 reads 总数为分母。
+
 默认 ONT 特征识别流程还会输出以下文件和目录。
 
 | 路径 | 内容 |
