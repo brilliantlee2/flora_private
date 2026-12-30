@@ -106,7 +106,8 @@ def parse_args():
     parser.add_argument("--whitelist-5p", default=None)
     parser.add_argument("--read-assigned-cell", default=None)
     parser.add_argument("--barcode-to-cell", default=None)
-    parser.add_argument("--barcode-validity-tsv", help="Per-end counts from barcode_validity_summary.tsv")
+    # Older workflow scripts pass this option. Only the upstream QC stage needs the file.
+    parser.add_argument("--barcode-validity-tsv", help=argparse.SUPPRESS)
     parser.add_argument("--glycine-stats", default=None)
     parser.add_argument("--skip-glycine", action="store_true")
     parser.add_argument("--knee-plot-3p", default=None)
@@ -1058,19 +1059,30 @@ def summary_rows(report_df, qc_df, per_cell):
     return rows
 
 
-def mapping_rows(report_df, qc_df, denominator):
+def mapping_summary(report_df, qc_df, denominator, skip_glycine):
     aligned = metric(report_df, qc_df, "Aligned BAM reads")
     unmapped = metric(report_df, qc_df, "Unmapped")
     if denominator is None:
         denominator = metric(report_df, qc_df, "Input reads")
     aligned_ratio = aligned / denominator if aligned is not None and denominator else None
     unmapped_ratio = unmapped / denominator if unmapped is not None and denominator else None
-    return [
-        {"Metric": "Aligned BAM reads / total reads", "Value": format_percent(aligned_ratio)},
+    aligned_percent = format_percent(aligned_ratio)
+    rows = [
+        {"Metric": "Aligned BAM reads / total reads", "Value": aligned_percent},
         {"Metric": "Unmapped / total reads", "Value": format_percent(unmapped_ratio)},
         {"Metric": "Unique genes", "Value": metric_text(report_df, qc_df, "Unique genes")},
         {"Metric": "Unique isoforms", "Value": metric_text(report_df, qc_df, "Unique isoforms")},
     ]
+    raw_source = ("all records in the supplied full-length FASTQ because Glycine was skipped"
+                  if skip_glycine else "all input FASTQ records before Glycine filtering")
+    definition = (
+        "The numerator counts distinct read IDs with at least one mapped record in the genome BAM. "
+        "Each read counts once, regardless of how many alignments it has or whether it was assigned to a cell or gene. "
+        f"The denominator is Raw reads in the Sequencing table ({raw_source})."
+    )
+    if aligned_percent != "NA":
+        definition += f" For this sample, {format_integer(aligned)} ÷ {format_integer(denominator)} = {aligned_percent}."
+    return rows, definition
 
 
 def per_cell_payload(path):
@@ -1136,33 +1148,6 @@ def saturation_label(saturation):
     return f'<div class="depth-stat">{label} <strong>{format_percent(rate)}</strong></div>'
 
 
-def barcode_validity_section(path):
-    if not path or not Path(path).is_file():
-        return ""
-    with open(path, encoding="utf-8", newline="") as handle:
-        record = next(csv.DictReader(handle, delimiter="\t"), {})
-    fields = [("3′ only", "only_3p_n"), ("5′ only", "only_5p_n"),
-              ("Both ends", "both_n"), ("Neither end", "neither_n")]
-    try:
-        total = int(record["total_rows"])
-        counts = [int(record[key]) for _, key in fields]
-        if min(counts) < 0 or sum(counts) != total:
-            raise ValueError("inconsistent counts")
-    except (KeyError, TypeError, ValueError):
-        print("WARNING: incomplete or inconsistent barcode validity counts", file=sys.stderr)
-        return ""
-    any_end = format_percent((total - counts[3]) / total if total else None)
-    one_end = format_percent((counts[0] + counts[1]) / total if total else None)
-    items = [(label, f"{format_percent(count / total if total else None)} · {count:,}")
-             for (label, _), count in zip(fields, counts)]
-    return f"""
-        <h3 class="detail-title">Barcode validity by end</h3>
-        <p class="report-caption">Of {total:,} reads checked, <strong>{any_end}</strong> had at least
-        one valid barcode after correction and <strong>{one_end}</strong> had exactly one valid end.</p>
-        {metric_strip(items)}
-    """
-
-
 def run_context(params, skip_glycine, mixed):
     # Do not expose absolute paths or command-line arguments in shared reports.
     parts = ["Mixed species" if mixed else "Single species"]
@@ -1177,8 +1162,6 @@ def run_context(params, skip_glycine, mixed):
         parts.append("Expected cells " + format_integer(params["exp_cells"]))
     parts.append("Supplied full-length reads" if skip_glycine else "Glycine enabled")
     labels = "".join(f"<span>{html.escape(item)}</span>" for item in parts)
-    if params.get("example_data") == "synthetic":
-        labels = "<strong>Synthetic example · simulated counts and coordinates</strong>" + labels
     return f'<div class="run-context">{labels}</div>'
 
 
@@ -1445,12 +1428,10 @@ def new_report_markup(sections, show_saturation=False):
     display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 0;
     color: #47596e; margin: .35rem 0 1rem; line-height: 1.35; font-size: .82rem;
   }}
-  .run-context strong {{ color: #095e66; margin-right: 1rem; }}
   .run-context span + span {{ border-left: 1px solid #becbd9; padding-left: .8rem; margin-left: .8rem; }}
   .report-caption {{
     color: #52657b; font-size: .87rem; line-height: 1.55; margin: .65rem 0 .9rem;
   }}
-  .detail-title {{ margin: 1.6rem 0 0; font-size: 1.02rem; }}
   .metric-strip {{
     display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr);
     background: #f3f7fc; padding: 1rem .3rem; border-radius: .7rem;
@@ -1460,7 +1441,6 @@ def new_report_markup(sections, show_saturation=False):
   .metric-strip > div:last-child {{ border: 0; }}
   .metric-strip dt {{ color: #445c76; font-size: .83rem; line-height: 1.4; }}
   .metric-strip dd {{ color: #153d68; font-size: 1.32rem; font-weight: 650; margin-top: .2rem; }}
-  #library-tab .metric-strip dd {{ font-size: 1rem; }}
   .depth-stat {{ color: #334b64; font-size: 1rem; }}
   .depth-stat strong {{ color: #1358a2; margin-left: .45rem; font-size: 1.4rem; }}
   .violin-panel, .summary-plot-col {{ min-width: 0; }}
@@ -1567,7 +1547,6 @@ def new_report_markup(sections, show_saturation=False):
         <div class="table-panel" id="ReadSummaryTable">{sections["read_summary_rows"]}</div>
         <div class="plot-panel"><div id="read-assignment-plot" class="dynamic-plot-wide"></div></div>
       </div>
-      {sections.get("barcode_detail", "")}
     </section>
 
     <section class="section-card report-section" data-library-content="gene-expression">
@@ -2186,6 +2165,7 @@ def main():
     )
 
     read_summary_rows, total_reads = build_read_summary(report_df, qc_df, args.skip_glycine, args.glycine_stats)
+    mapping_rows, aligned_definition = mapping_summary(report_df, qc_df, total_reads, args.skip_glycine)
     per_cell = per_cell_payload(args.per_cell_qc_tsv)
     summary_violin_rows = summary_violin_cards([
         {
@@ -2329,14 +2309,13 @@ def main():
             ("Exported percentages", "In the report metrics TSV, percentages for Barcode-valid, Cell-assigned, Gene assigned and Transcript assigned use Full length reads as their denominator."),
         ])),
         "read_summary_rows": pbmc_metric_rows_3col(read_summary_rows) + skip_note,
-        "barcode_detail": barcode_validity_section(args.barcode_validity_tsv),
         "mapping_bar": pbmc_section_bar("Mapping & Annotation", "mapping-detail", help_dl([
-            ("Aligned BAM reads / total reads", "Distinct read IDs with at least one mapped alignment in the genome BAM divided by all input reads. A read with multiple alignments counts once."),
+            ("Aligned BAM reads / total reads", aligned_definition),
             ("Unmapped / total reads", "Unmapped BAM records divided by all input reads. Reads removed before alignment contribute to neither mapping count, so the two percentages can sum to less than 100%."),
             ("Unique genes", unique_def),
             ("Unique isoforms", isoform_def),
         ])),
-        "mapping_rows": pbmc_metric_rows(mapping_rows(report_df, qc_df, total_reads)) + skip_note,
+        "mapping_rows": pbmc_metric_rows(mapping_rows) + skip_note,
         "saturation_value": saturation_label(payload["saturation"]),
         "saturation_bar": pbmc_section_bar("Saturation", "saturation-detail", help_dl([
             ("Mean reads per cell", "Full-depth input reads per estimated cell multiplied by the sampling fraction. Subsampling uses rows from the final cell table."),

@@ -39,8 +39,12 @@ class ReportDetails(unittest.TestCase):
                 inputs[key] = Path(tmp) / key
                 inputs[key].write_text(content)
             out = Path(tmp) / "sample.html"
-            args = [sys.executable, str(GENERATOR), "--skip-glycine", "--sample-id", "test",
+            args = [sys.executable, str(GENERATOR), "--sample-id", "test",
                     "--output-html", str(out)]
+            if mode == "light":
+                args.extend(["--glycine-stats", str(base / "glycine/fixture_single.identifying_statistic.txt")])
+            else:
+                args.append("--skip-glycine")
             for key, path in inputs.items():
                 args.extend(["--" + key, str(path)])
             subprocess.run(args, check=True, capture_output=True, text=True)
@@ -156,17 +160,46 @@ class ReportDetails(unittest.TestCase):
         self.assertNotIn("/private/root", body)
         self.assertIn("demo&lt;ref&gt;", body)
 
-    def test_barcode_counts_use_their_own_denominator(self):
-        for script in ("run_all.sh", "run_all_mixed_species.sh"):
-            source = (ROOT / script).read_text().split("BUILD_REPORT_ARGS=(", 1)[1]
-            self.assertIn('--barcode-validity-tsv "${BARCODE_VALIDITY_SUMMARY}"', source)
-        body, _ = self.render(barcode=True, custom={
-            "barcode-validity-tsv": "total_rows\tvalid_any_n\tonly_3p_n\tonly_5p_n\tboth_n\tneither_n\n"
-                                   "20\t15\t3\t4\t8\t5\n"
+    def test_per_end_counts_and_example_banner_are_omitted(self):
+        body, data = self.render(barcode=True, custom={
+            "parameters-tsv": "Parameter\tValue\nexample_data\tsynthetic\nref_dir\t/example/GRCh38\n"
         })
-        for label in ["Barcode validity by end", "3′ only", "5′ only", "Both ends",
-                      "Neither end", "40.00%", "25.00%", "15.00%", "20.00%", "35.00%", "75.00%"]:
-            self.assertIn(label, body)
+        self.assertIn("Reference GRCh38", body)
+        self.assertIn("Barcode-valid", data["readSummary"]["labels"])
+        for text in ["Synthetic example", "simulated counts and coordinates", "Barcode validity by end",
+                     "3′ only", "5′ only", "Both ends", "Neither end", "exactly one valid end"]:
+            self.assertNotIn(text, body)
+        for script in ("run_all.sh", "run_all_mixed_species.sh"):
+            qc_args, report_args = (ROOT / script).read_text().split("BUILD_REPORT_ARGS=(", 1)
+            self.assertIn('--barcode-validity-tsv "${BARCODE_VALIDITY_SUMMARY}"', qc_args)
+            self.assertNotIn("--barcode-validity-tsv", report_args)
+
+    def test_mapping_help_uses_distinct_mapped_reads_and_sequencing_raw_reads(self):
+        body, _ = self.render("light", custom={
+            "report-metrics-tsv": lambda s: s.replace("Input reads\t24\t24", "Input reads\t1200\t1,200"),
+            "rna-qc-metrics-tsv": lambda s: s.replace("Aligned BAM reads\t24", "Aligned BAM reads\t17"),
+        })
+        help_text = body.split('id="mapping-detail"', 1)[1].split("</dl>", 1)[0]
+        self.assertIn("distinct read ID", help_text)
+        self.assertIn("Raw reads", help_text)
+        self.assertIn("before Glycine filtering", help_text)
+        self.assertIn("17 ÷ 1,200 = 1.42%", help_text)
+        self.assertRegex(body, r"Aligned BAM reads / total reads</td>\s*<td[^>]*>1.42%</td>")
+
+    def test_mapping_help_with_glycine_skipped_and_unavailable_ratios(self):
+        for aligned, raw, expected in [("0", 24, "0 ÷ 24 = 0.00%"), ("NA", 24, None), ("0", 0, None)]:
+            with self.subTest(aligned=aligned, raw=raw):
+                body, _ = self.render(custom={
+                    "report-metrics-tsv": lambda s: s.replace("Input reads\t24\t24", f"Input reads\t{raw}\t{raw}"),
+                    "rna-qc-metrics-tsv": lambda s: s.replace("Aligned BAM reads\t24", f"Aligned BAM reads\t{aligned}"),
+                })
+                help_text = body.split('id="mapping-detail"', 1)[1].split("</dl>", 1)[0]
+                self.assertIn("supplied full-length FASTQ", help_text)
+                if expected:
+                    self.assertIn(expected, help_text)
+                else:
+                    self.assertNotIn(" ÷ ", help_text)
+                    self.assertRegex(body, r"Aligned BAM reads / total reads</td>\s*<td[^>]*>NA</td>")
 
 
 if __name__ == "__main__":

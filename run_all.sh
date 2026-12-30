@@ -1343,7 +1343,6 @@ BUILD_REPORT_ARGS=(
   --whitelist-3p "${UPSTREAM_DIR}/whitelist_3p.csv"
   --whitelist-5p "${UPSTREAM_DIR}/whitelist_5p.csv"
   --barcode-to-cell "${UPSTREAM_DIR}/barcode_to_cell.csv"
-  --barcode-validity-tsv "${BARCODE_VALIDITY_SUMMARY}"
   --knee-plot-3p "${UPSTREAM_DIR}/knee_plot_3p.png"
   --knee-plot-5p "${UPSTREAM_DIR}/knee_plot_5p.png"
   --saturation-png "${SAMPLE_ID}.saturation_curves.png"
